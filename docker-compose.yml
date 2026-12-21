@@ -5,6 +5,10 @@ services:
     env_file:
       - .env # copy from .env-example with server info
     command: ["-insecure", "-password", "${MUMZIC_PASSWORD}", "-server", "${MUMZIC_SERVER}", "-username", "${MUMZIC_USER}"]
+    # To expose the local Web UI from Docker:
+    # ports:
+    #   - "127.0.0.1:8080:8080"
+    # and add "-web", "0.0.0.0:8080" to command above
  #   volumes:
     #  - "${HOME}/Music:/app/Music:ro" # genMusicSQLiteDB -trim="${HOME}/Music" -prefix="/app/Music" ${HOME}/Music
     #  - ./media.db:/app/media.db # <-- from genMusicSQLiteDB

@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mumzic — Queue &amp; Radio</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-name">mumzic</span>
+      <span id="conn-badge" class="badge badge-muted" aria-live="polite">Connecting</span>
+    </div>
+
+    <div class="mode-switch" role="group" aria-label="Playback Mode">
+      <button type="button" id="mode-queue-btn" class="mode-btn" data-mode="queue" aria-pressed="true">Queue Mode</button>
+      <button type="button" id="mode-radio-btn" class="mode-btn" data-mode="internet_radio" aria-pressed="false">Internet Radio</button>
+    </div>
+
+    <div class="volume-control">
+      <label for="volume-slider" class="sr-only">Volume</label>
+      <span class="volume-label">Vol</span>
+      <input id="volume-slider" type="range" min="1" max="100" value="30">
+      <span id="volume-value" class="volume-value">30%</span>
+    </div>
+  </header>
+
+  <section class="now-playing" aria-label="Now Playing">
+    <div class="np-cover-wrap">
+      <img id="np-cover" class="np-cover" alt="" hidden>
+      <div id="np-placeholder" class="np-placeholder" aria-hidden="true">&#9835;</div>
+    </div>
+    <div class="np-info">
+      <div class="np-meta">
+        <span id="np-status" class="badge badge-muted">Stopped</span>
+        <span id="np-source" class="badge badge-muted" hidden></span>
+      </div>
+      <h1 id="np-title" class="np-title">Nothing playing</h1>
+      <p id="np-subtitle" class="np-subtitle">Queue a track or tune a radio station.</p>
+    </div>
+    <div class="np-controls">
+      <button type="button" id="btn-play" class="btn btn-primary">Play</button>
+      <button type="button" id="btn-stop" class="btn">Stop</button>
+      <button type="button" id="btn-skip" class="btn">Skip</button>
+    </div>
+  </section>
+
+  <main class="main-wrap">
+    <!-- Queue Mode View -->
+    <div id="view-queue" class="queue-layout">
+      <section class="panel queue-panel" aria-labelledby="queue-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="queue-heading">Queue <span id="queue-count" class="count-pill">0</span></h2>
+          </div>
+          <div class="panel-actions">
+            <label class="toggle-chip" title="Continuously shuffle random local tracks from media.db">
+              <input type="checkbox" id="toggle-local-radio">
+              <span>Local Shuffle</span>
+            </label>
+            <button type="button" id="btn-clear-upcoming" class="btn btn-sm">Clear Upcoming</button>
+            <button type="button" id="btn-clear-all" class="btn btn-sm btn-danger">Clear All</button>
+          </div>
+        </div>
+        <div id="queue-list" class="queue-list" role="list"></div>
+      </section>
+
+      <section class="panel media-panel" aria-label="Add Media">
+        <div class="tabs" role="tablist" aria-label="Media Sources">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="albums">Local Albums</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tracks">Local Tracks</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="dlp">yt-dlp / Playlists</button>
+        </div>
+
+        <!-- Local Albums Tab -->
+        <div id="tab-albums" class="tab-panel" role="tabpanel">
+          <form id="album-search-form" class="search-row">
+            <input id="album-search-input" type="search" placeholder="Search albums or artists..." aria-label="Search albums">
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <div id="albums-empty" class="empty-state" hidden>No local albums found.</div>
+          <div id="albums-list" class="media-list"></div>
+        </div>
+
+        <!-- Local Tracks Tab -->
+        <div id="tab-tracks" class="tab-panel" role="tabpanel" hidden>
+          <form id="track-search-form" class="search-row">
+            <input id="track-search-input" type="search" placeholder="Search tracks by artist, title, or album..." aria-label="Search tracks">
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <div id="tracks-empty" class="empty-state" hidden>No matching tracks found.</div>
+          <div id="tracks-list" class="media-list"></div>
+        </div>
+
+        <!-- yt-dlp / Playlists Tab -->
+        <div id="tab-dlp" class="tab-panel" role="tabpanel" hidden>
+          <form id="dlp-form" class="dlp-form">
+            <label for="dlp-input" class="field-label">Whitelisted URL (video or playlist) or YouTube search</label>
+            <div class="search-row">
+              <input id="dlp-input" type="text" placeholder="https://www.youtube.com/playlist?list=... or search query" required>
+              <button type="submit" id="btn-dlp-preview" class="btn">Preview</button>
+            </div>
+            <div class="dlp-quick-actions">
+              <button type="button" id="btn-dlp-direct-end" class="btn btn-primary btn-sm">Add to Queue</button>
+              <button type="button" id="btn-dlp-direct-next" class="btn btn-sm">Play Next</button>
+              <button type="button" id="btn-dlp-direct-now" class="btn btn-sm">Play Now</button>
+            </div>
+          </form>
+
+          <div id="dlp-preview-box" class="dlp-preview" hidden>
+            <div class="dlp-preview-header">
+              <strong id="dlp-preview-count">0 entries</strong>
+              <div class="btn-group">
+                <button type="button" id="btn-dlp-queue-end" class="btn btn-primary btn-sm">Queue All</button>
+                <button type="button" id="btn-dlp-queue-next" class="btn btn-sm">All Next</button>
+                <button type="button" id="btn-dlp-queue-now" class="btn btn-sm">Play Now</button>
+              </div>
+            </div>
+            <ul id="dlp-preview-list" class="dlp-preview-list"></ul>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Dedicated Internet Radio Mode View -->
+    <div id="view-radio" class="radio-layout" hidden>
+      <div class="radio-banner">
+        <div>
+          <h2>Internet Radio Mode</h2>
+          <p class="muted">Streaming preset internet radio stations. Your queue (<span id="radio-preserved-count">0</span> track(s)) is paused and preserved.</p>
+        </div>
+        <div class="btn-group">
+          <button type="button" id="btn-return-queue" class="btn">Return to Queue</button>
+          <button type="button" id="btn-open-add-station" class="btn btn-primary">+ Add Station</button>
+        </div>
+      </div>
+
+      <div id="stations-grid" class="stations-grid"></div>
+    </div>
+  </main>
+
+  <dialog id="add-station-dialog" aria-labelledby="add-station-title">
+    <form id="add-station-form" class="dialog-form" method="dialog">
+      <h2 id="add-station-title">Add Internet Radio Station</h2>
+      <div class="form-field">
+        <label for="station-name">Station Name</label>
+        <input id="station-name" type="text" required placeholder="e.g. SomaFM: Lush">
+      </div>
+      <div class="form-field">
+        <label for="station-url">Stream URL (http:// or https://)</label>
+        <input id="station-url" type="url" required placeholder="https://ice1.somafm.com/lush-128-mp3">
+      </div>
+      <div class="form-field">
+        <label for="station-genre">Genre (optional)</label>
+        <input id="station-genre" type="text" placeholder="e.g. Ambient / Electronic">
+      </div>
+      <label class="checkbox-field">
+        <input id="station-ytdlp" type="checkbox">
+        <span>Stream via yt-dlp (must match whitelist.txt)</span>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="btn-cancel-station" class="btn">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Station</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

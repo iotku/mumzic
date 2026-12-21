@@ -114,6 +114,13 @@ You can `go build` which should pull in my modified gumble which has stereo supp
 ./mumzic -insecure -server [hostname or ip]
 ```
 
+### Local Web UI & Internet Radio
+
+By default, `mumzic` starts a local Web UI on `http://127.0.0.1:8080` for queue management, browsing/queueing local albums from `media.db`, queueing `yt-dlp` playlists, and switching to a dedicated **Internet Radio** mode with preset stations (`radios.json`).
+
+- `-web string` — Web UI listen address (default `"127.0.0.1:8080"`, set `""` to disable)
+- `-radios string` — Path to preset internet radio stations JSON file (default `"radios.json"`)
+
 For additional options (such as setting the **username** or **password**), see `mumzic -help`
 
 <details>

@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"errors"
+	"html"
 	"log"
 	"os"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/iotku/mumzic/helper"
 	"github.com/iotku/mumzic/messages"
 	"github.com/iotku/mumzic/playlist"
+	"github.com/iotku/mumzic/radio"
 	"github.com/iotku/mumzic/search"
 	"github.com/iotku/mumzic/youtubedl"
 	"layeh.com/gumble/gumble"
@@ -22,13 +24,26 @@ import (
 	_ "layeh.com/gumble/opus"
 )
 
+// Playback modes
+const (
+	ModeQueue         = "queue"          // play from the queue (optionally shuffling local files with IsRadio)
+	ModeInternetRadio = "internet_radio" // play a preset internet radio station, the queue is preserved
+)
+
+// Queue insert positions for QueueEntries
+const (
+	QueueEnd  = "end"
+	QueueNext = "next"
+	QueueNow  = "now"
+)
+
 type Player struct {
 	stream   *gumbleffmpeg.Stream
 	Client   *gumble.Client
 	targets  []*gumble.User
 	Playlist playlist.List
 	Volume   float32
-	IsRadio  bool
+	IsRadio  bool // local shuffle "radio" (random tracks from media.db), only used in ModeQueue
 	Config   *database.Config
 
 	// Syncronization
@@ -37,6 +52,10 @@ type Player struct {
 	stopCancel context.CancelFunc
 	stopDone   chan struct{}
 	isPlaying  bool
+
+	mode          string
+	activeStation *radio.Station
+	onChange      func()
 }
 
 func (player *Player) AddTarget(username string) {
@@ -56,6 +75,9 @@ func (player *Player) AddTarget(username string) {
 
 func (player *Player) RemoveTarget(username string) {
 	user := player.Client.Users.Find(username)
+	if user == nil {
+		return
+	}
 	for i, v := range player.targets {
 		if v.UserID == user.UserID {
 			player.targets = append(player.targets[:i], player.targets[i+1:]...)
@@ -111,6 +133,68 @@ func NewPlayer(client *gumble.Client, config *database.Config) *Player {
 		stopCancel: cancel,
 		stopDone:   make(chan struct{}),
 		isPlaying:  false,
+		mode:       ModeQueue,
+	}
+}
+
+// SetOnChange registers a callback which is invoked (without locks held) whenever the player state changes.
+// The callback must not block.
+func (player *Player) SetOnChange(fn func()) {
+	player.mu.Lock()
+	defer player.mu.Unlock()
+	player.onChange = fn
+}
+
+// NotifyChange informs the registered listener (e.g. the web UI) that the player state may have changed.
+func (player *Player) NotifyChange() {
+	player.mu.RLock()
+	fn := player.onChange
+	player.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// GetMode returns the current playback mode (ModeQueue or ModeInternetRadio)
+func (player *Player) GetMode() string {
+	player.mu.RLock()
+	defer player.mu.RUnlock()
+	return player.mode
+}
+
+// GetActiveStation returns a copy of the selected internet radio station, or nil.
+func (player *Player) GetActiveStation() *radio.Station {
+	player.mu.RLock()
+	defer player.mu.RUnlock()
+	if player.activeStation == nil {
+		return nil
+	}
+	st := *player.activeStation
+	return &st
+}
+
+// SetMode switches between queue and internet radio mode. Whatever is currently playing is stopped,
+// but the queue (and its position) is preserved.
+func (player *Player) SetMode(mode string) error {
+	if mode != ModeQueue && mode != ModeInternetRadio {
+		return errors.New("unknown mode: " + mode)
+	}
+	if player.GetMode() == mode {
+		return nil
+	}
+	player.Stop(true)
+	player.mu.Lock()
+	player.mode = mode
+	player.activeStation = nil
+	player.mu.Unlock()
+	player.NotifyChange()
+	return nil
+}
+
+// EnsureQueueMode switches back to queue mode if internet radio mode is active.
+func (player *Player) EnsureQueueMode() {
+	if player.GetMode() != ModeQueue {
+		_ = player.SetMode(ModeQueue)
 	}
 }
 
@@ -124,6 +208,15 @@ func (player *Player) IsPlaying() bool {
 	player.mu.RLock()
 	defer player.mu.RUnlock()
 	return player.isPlaying && player.stream != nil && player.stream.State() == gumbleffmpeg.StatePlaying
+}
+
+// Elapsed returns how long the current stream has been playing.
+func (player *Player) Elapsed() time.Duration {
+	stream := player.stream
+	if stream == nil || !player.IsPlaying() {
+		return 0
+	}
+	return stream.Elapsed()
 }
 
 // PlayCurrent plays the playlist at the current position should the player not already be playing.
@@ -140,10 +233,11 @@ func (player *Player) WaitForStop() {
 	}
 
 	// Wait for either stream completion or stop signal
+	stream := player.stream
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		player.stream.Wait()
+		stream.Wait()
 	}()
 
 	select {
@@ -164,11 +258,26 @@ func (player *Player) WaitForStop() {
 
 	if !shouldContinue {
 		player.markStopped()
+		player.NotifyChange()
+		return
+	}
+
+	if player.GetMode() == ModeInternetRadio { // stream dropped, don't touch the queue
+		log.Println("Internet radio stream ended")
+		player.markStopped()
+		helper.SetComment(player.Client, "Not Playing.")
+		player.NotifyChange()
 		return
 	}
 
 	if player.IsRadio {
-		err := player.Playlist.AddNext(strconv.Itoa(search.GetRandomTrackIDs(1)[0]))
+		ids := search.GetRandomTrackIDs(1)
+		var err error
+		if len(ids) == 0 {
+			err = errors.New("no local tracks available")
+		} else {
+			err = player.Playlist.AddNext(strconv.Itoa(ids[0]))
+		}
 		if err != nil {
 			helper.ChanMsg(player.Client, "<b style=\"color:red\">Error Adding Radio Track: </b>"+err.Error())
 			log.Println("Radio failed to Playlist.AddNext a random track ID, stale database?: ", err)
@@ -180,6 +289,7 @@ func (player *Player) WaitForStop() {
 		player.PlayCurrent()
 	} else {
 		player.requestStop()
+		player.NotifyChange()
 	}
 }
 
@@ -199,10 +309,12 @@ func (player *Player) Play(path string) {
 
 	if err != nil {
 		helper.ChanMsg(player.Client, "<b style=\"color:red\">Error: </b>"+err.Error())
+		player.NotifyChange()
 		return
 	}
 
 	player.markPlaying()
+	player.NotifyChange()
 	nowPlaying := player.NowPlaying()
 	helper.ChanMsg(player.Client, nowPlaying)
 	helper.SetComment(player.Client, nowPlaying)
@@ -248,6 +360,7 @@ func (player *Player) Stop(shouldStop bool) {
 			log.Println("WARNING: Stream did not stop properly within timeout")
 		}
 	}
+	player.NotifyChange()
 }
 
 func (player *Player) PlayFile(path string) error {
@@ -287,12 +400,214 @@ func (player *Player) PlayYT(url string) error {
 	return err
 }
 
+// PlayStation switches to internet radio mode and starts streaming the provided station.
+func (player *Player) PlayStation(station radio.Station) error {
+	if err := radio.ValidateURL(station.URL); err != nil {
+		return err
+	}
+	if station.UseYtDLP && !youtubedl.IsWhiteListedURL(station.URL) {
+		return errors.New("station URL doesn't meet the yt-dlp whitelist")
+	}
+
+	player.Stop(true)
+	player.mu.Lock()
+	player.mode = ModeInternetRadio
+	st := station
+	player.activeStation = &st
+	player.mu.Unlock()
+
+	var source gumbleffmpeg.Source
+	if station.UseYtDLP {
+		source = youtubedl.GetYtDLSource(station.URL)
+	} else {
+		source = gumbleffmpeg.SourceFile(station.URL) // ffmpeg reads http(s) streams directly
+	}
+	player.stream = gumbleffmpeg.New(player.Client, source)
+	player.stream.Volume = player.Volume
+	if err := player.stream.Play(); err != nil {
+		player.NotifyChange()
+		return err
+	}
+
+	player.markPlaying()
+	player.NotifyChange()
+	msg := radioNowPlaying(station)
+	helper.ChanMsg(player.Client, msg)
+	helper.SetComment(player.Client, msg)
+	go player.WaitForStop()
+	return nil
+}
+
+func radioNowPlaying(station radio.Station) string {
+	var b strings.Builder
+	b.WriteString("<h2><u>Now Playing</u></h2><table><tr><td><b>Internet Radio:</b> ")
+	b.WriteString(html.EscapeString(station.Name))
+	b.WriteString("</td></tr>")
+	if station.Genre != "" {
+		b.WriteString("<tr><td>" + html.EscapeString(station.Genre) + "</td></tr>")
+	}
+	b.WriteString("</table>")
+	return b.String()
+}
+
+// Resume resumes playback for the current mode (re-tunes the station or plays the current queue item).
+func (player *Player) Resume() error {
+	if player.IsPlaying() {
+		return nil
+	}
+	if player.GetMode() == ModeInternetRadio {
+		st := player.GetActiveStation()
+		if st == nil {
+			return errors.New("pick a station first")
+		}
+		return player.PlayStation(*st)
+	}
+	if player.Playlist.IsEmpty() {
+		return errors.New("the queue is empty")
+	}
+	player.PlayCurrent()
+	return nil
+}
+
+// SkipNext skips the current queue track (picking a new random track in local shuffle mode).
+func (player *Player) SkipNext() error {
+	if player.GetMode() == ModeInternetRadio {
+		return errors.New("skip is not available in internet radio mode")
+	}
+	if player.IsRadio {
+		ids := search.GetRandomTrackIDs(1)
+		if len(ids) == 0 {
+			return errors.New("no local tracks available")
+		}
+		return player.PlayNow(strconv.Itoa(ids[0]))
+	}
+	player.Skip(1)
+	return nil
+}
+
+// SetLocalRadio enables or disables shuffling random local tracks forever.
+func (player *Player) SetLocalRadio(enabled bool) error {
+	if enabled {
+		ids := search.GetRandomTrackIDs(1)
+		if len(ids) == 0 {
+			return errors.New("no local tracks available (media.db missing?)")
+		}
+		player.EnsureQueueMode()
+		player.IsRadio = true
+		if !player.IsPlaying() {
+			if err := player.PlayNow(strconv.Itoa(ids[0])); err != nil {
+				return err
+			}
+		}
+	} else {
+		player.IsRadio = false
+	}
+	player.NotifyChange()
+	return nil
+}
+
+// IsLocalRadio reports whether local shuffle radio is enabled.
+func (player *Player) IsLocalRadio() bool {
+	return player.IsRadio
+}
+
+// PlayAt jumps to the absolute queue index and starts playing it.
+func (player *Player) PlayAt(index int) error {
+	player.EnsureQueueMode()
+	if index < 0 || index >= player.Playlist.Size() {
+		return playlist.ErrInvalidIndex
+	}
+	player.Stop(true)
+	if err := player.Playlist.JumpTo(index); err != nil {
+		return err
+	}
+	player.PlayCurrent()
+	return nil
+}
+
+// QueueEntries adds entries to the queue. where is QueueEnd, QueueNext or QueueNow.
+// Playback is started automatically when nothing else was pending in the queue.
+func (player *Player) QueueEntries(entries []playlist.Entry, where string) error {
+	if len(entries) == 0 {
+		return errors.New("nothing to queue")
+	}
+	player.IsRadio = false // explicitly queued music takes over from local shuffle
+
+	switch where {
+	case QueueNow:
+		player.EnsureQueueMode()
+		player.Stop(true)
+		wasEmpty := player.Playlist.IsEmpty()
+		player.Playlist.QueueEntriesNext(entries)
+		if !wasEmpty {
+			player.Playlist.Next()
+		}
+		player.PlayCurrent()
+	case QueueNext, QueueEnd, "":
+		wasEmpty := player.Playlist.IsEmpty()
+		idle := wasEmpty || !player.Playlist.HasNext()
+		if where == QueueNext {
+			player.Playlist.QueueEntriesNext(entries)
+		} else {
+			player.Playlist.QueueEntries(entries)
+		}
+		if player.GetMode() == ModeQueue && idle && !player.IsPlaying() {
+			if !wasEmpty {
+				player.Playlist.Next()
+			}
+			player.PlayCurrent()
+		}
+	default:
+		return errors.New("unknown queue position: " + where)
+	}
+	player.NotifyChange()
+	return nil
+}
+
+// QueueSnapshot returns the current and upcoming queue items (see playlist.List.Snapshot).
+func (player *Player) QueueSnapshot(max int) ([]playlist.Item, int, int) {
+	return player.Playlist.Snapshot(max)
+}
+
+// RemoveQueueItem removes an upcoming queue item by absolute index.
+func (player *Player) RemoveQueueItem(index int) error {
+	err := player.Playlist.RemoveAt(index)
+	player.NotifyChange()
+	return err
+}
+
+// MoveQueueItem reorders an upcoming queue item.
+func (player *Player) MoveQueueItem(from, to int) error {
+	err := player.Playlist.Move(from, to)
+	player.NotifyChange()
+	return err
+}
+
+// ClearQueue clears the upcoming tracks, or everything (stopping queue playback) when all is true.
+func (player *Player) ClearQueue(all bool) {
+	if all {
+		if player.GetMode() == ModeQueue {
+			player.Stop(true)
+		}
+		player.Playlist.ClearAll()
+	} else {
+		player.Playlist.ClearUpcoming()
+	}
+	player.NotifyChange()
+}
+
 func (player *Player) SetVolume(value float32) {
 	player.Volume = value
 	player.Config.Volume = value
 	if player.stream != nil {
 		player.stream.Volume = value
 	}
+	player.NotifyChange()
+}
+
+// GetVolume returns the current volume (0.0 - 1.0)
+func (player *Player) GetVolume() float32 {
+	return player.Volume
 }
 
 // markPlaying marks the player as actively playing

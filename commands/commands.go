@@ -20,8 +20,13 @@ func IsCommand(message string, isPrivate bool, username string, config *database
 }
 
 func CommandDispatch(player *playback.Player, msg string, isPrivate bool, sender string) {
-	helper.DebugPrintln("IsPlaying:", player.IsPlaying(), "Len:", len(player.Playlist.Playlist), "Count", player.Playlist.Count(), "PlPos:", player.Playlist.Position, "HasNext:", player.Playlist.HasNext())
+	helper.DebugPrintln("IsPlaying:", player.IsPlaying(), "Len:", player.Playlist.Size(), "Count", player.Playlist.Count(), "PlPos:", player.Playlist.GetPosition(), "HasNext:", player.Playlist.HasNext())
 	command, arg := getCommandAndArg(msg, player.Client.Self.Name, player.Config)
+	defer player.NotifyChange() // keep the web UI in sync with chat commands
+
+	if leavesInternetRadio(command) {
+		player.EnsureQueueMode()
+	}
 
 	switch command {
 	case "play", "add":
@@ -73,6 +78,15 @@ func CommandDispatch(player *playback.Player, msg string, isPrivate bool, sender
 	case "uinfo":
 		helper.MsgDispatch(player.Client, isPrivate, sender, player.Client.Self.Hash)
 	}
+}
+
+// leavesInternetRadio reports whether a command should switch the player back from internet radio to queue mode.
+func leavesInternetRadio(command string) bool {
+	switch command {
+	case "play", "add", "playnow", "skip", "next", "rand", "random", "radio":
+		return true
+	}
+	return false
 }
 
 func skip(player *playback.Player, sender string, isPrivate bool, arg string) {
