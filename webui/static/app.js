@@ -6,6 +6,8 @@
   let state = null;
   let lastCoverPath = "";
   let previewEntries = [];
+  let previewSelected = new Set();
+  let lastCheckedIdx = null;
   let expandedAlbums = new Set();
   let dragFromIndex = null;
   let toastTimer = null;
@@ -472,6 +474,15 @@
   });
 
   // --- yt-dlp / Playlists ---
+  function updatePreviewSelectionUI() {
+    const count = previewSelected.size;
+    const total = previewEntries.length;
+    $("dlp-preview-count").textContent = `${count} of ${total} selected`;
+    [$("btn-dlp-queue-end"), $("btn-dlp-queue-next"), $("btn-dlp-queue-now")].forEach((b) => {
+      b.disabled = count === 0;
+    });
+  }
+
   async function previewDLP() {
     const input = $("dlp-input").value.trim();
     if (!input) return;
@@ -482,19 +493,72 @@
       const data = await runAction(() => api("/api/dlp/resolve", { body: { input } }));
       if (!data) return;
       previewEntries = data.entries || [];
-      $("dlp-preview-count").textContent = `${previewEntries.length} entry${previewEntries.length === 1 ? "" : " entries"}`;
+      previewSelected = new Set(previewEntries.map((_, i) => i));
+      lastCheckedIdx = null;
       const ul = $("dlp-preview-list");
       ul.innerHTML = "";
-      previewEntries.forEach((entry) => {
+      previewEntries.forEach((entry, idx) => {
         const li = document.createElement("li");
-        li.textContent = entry.title;
+        const label = document.createElement("label");
+        label.className = "dlp-preview-item";
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = true;
+        cb.dataset.idx = String(idx);
+        cb.addEventListener("click", (e) => {
+          const checked = cb.checked;
+          if (e.shiftKey && lastCheckedIdx !== null && lastCheckedIdx !== idx) {
+            const start = Math.min(lastCheckedIdx, idx);
+            const end = Math.max(lastCheckedIdx, idx);
+            const boxes = ul.querySelectorAll("input[type='checkbox']");
+            for (let i = start; i <= end; i++) {
+              if (checked) {
+                previewSelected.add(i);
+              } else {
+                previewSelected.delete(i);
+              }
+              if (boxes[i]) boxes[i].checked = checked;
+            }
+          } else {
+            if (checked) {
+              previewSelected.add(idx);
+            } else {
+              previewSelected.delete(idx);
+            }
+          }
+          lastCheckedIdx = idx;
+          updatePreviewSelectionUI();
+        });
+
+        const num = document.createElement("span");
+        num.className = "dlp-preview-index";
+        num.textContent = `${idx + 1}.`;
+
+        const text = document.createElement("span");
+        text.textContent = entry.title;
+
+        label.append(cb, num, text);
+        li.appendChild(label);
         ul.appendChild(li);
       });
       $("dlp-preview-box").hidden = previewEntries.length === 0;
+      updatePreviewSelectionUI();
     } finally {
       btn.disabled = false;
       btn.textContent = "Preview";
     }
+  }
+
+  function setAllPreviewSelected(selected) {
+    const boxes = $("dlp-preview-list").querySelectorAll("input[type='checkbox']");
+    previewSelected = new Set();
+    previewEntries.forEach((_, i) => {
+      if (selected) previewSelected.add(i);
+      if (boxes[i]) boxes[i].checked = selected;
+    });
+    lastCheckedIdx = null;
+    updatePreviewSelectionUI();
   }
 
   async function queueDLP(position, usePreview) {
@@ -503,10 +567,21 @@
       showToast("Enter a URL or search query", true);
       return;
     }
-    const body = usePreview && previewEntries.length > 0
-      ? { entries: previewEntries, position }
-      : { input, position };
-    const buttons = [$("btn-dlp-direct-end"), $("btn-dlp-direct-next"), $("btn-dlp-direct-now")];
+    let body;
+    if (usePreview) {
+      const selectedEntries = previewEntries.filter((_, i) => previewSelected.has(i));
+      if (selectedEntries.length === 0) {
+        showToast("Select at least one entry to queue", true);
+        return;
+      }
+      body = { entries: selectedEntries, position };
+    } else {
+      body = { input, position };
+    }
+    const buttons = [
+      $("btn-dlp-direct-end"), $("btn-dlp-direct-next"), $("btn-dlp-direct-now"),
+      $("btn-dlp-queue-end"), $("btn-dlp-queue-next"), $("btn-dlp-queue-now"),
+    ];
     buttons.forEach((b) => { b.disabled = true; });
     try {
       const res = await runAction(() => api("/api/dlp/queue", { body }));
@@ -518,6 +593,7 @@
       }
     } finally {
       buttons.forEach((b) => { b.disabled = false; });
+      if (previewEntries.length > 0) updatePreviewSelectionUI();
     }
   }
 
@@ -525,6 +601,8 @@
     e.preventDefault();
     previewDLP();
   });
+  $("btn-dlp-select-all").addEventListener("click", () => setAllPreviewSelected(true));
+  $("btn-dlp-select-none").addEventListener("click", () => setAllPreviewSelected(false));
   $("btn-dlp-direct-end").addEventListener("click", () => queueDLP("end", false));
   $("btn-dlp-direct-next").addEventListener("click", () => queueDLP("next", false));
   $("btn-dlp-direct-now").addEventListener("click", () => queueDLP("now", false));

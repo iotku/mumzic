@@ -1,18 +1,24 @@
 package commands
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/iotku/mumzic/database"
 	"github.com/iotku/mumzic/helper"
 	"github.com/iotku/mumzic/messages"
 	"github.com/iotku/mumzic/playback"
+	"github.com/iotku/mumzic/playlist"
 	"github.com/iotku/mumzic/search"
 	"github.com/iotku/mumzic/youtubedl"
 )
+
+// DefaultMaxChatAdd limits how many tracks can be queued from a single chat command.
+const DefaultMaxChatAdd = 3
 
 func IsCommand(message string, isPrivate bool, username string, config *database.Config) bool {
 	message = strings.TrimSpace(message)
@@ -34,13 +40,7 @@ func CommandDispatch(player *playback.Player, msg string, isPrivate bool, sender
 	case "playnow":
 		playNow(player, sender, isPrivate, arg)
 	case "playnext", "addnext":
-		err := player.Playlist.AddNext(arg)
-		if err != nil {
-			helper.MsgDispatch(player.Client, isPrivate, sender, "Not Added: "+err.Error())
-			return
-		}
-
-		helper.MsgDispatch(player.Client, isPrivate, sender, "Added: "+player.Playlist.GetNextHuman())
+		playNextCmd(player, sender, isPrivate, arg)
 	case "stop":
 		player.Stop(true)
 	case "skip", "next":
@@ -104,11 +104,46 @@ func skip(player *playback.Player, sender string, isPrivate bool, arg string) {
 }
 
 func playNow(player *playback.Player, sender string, isPrivate bool, track string) {
+	if entries, handled, err := resolveChatEntries(track, DefaultMaxChatAdd); handled {
+		if err != nil {
+			helper.MsgDispatch(player.Client, isPrivate, sender, "Not Added: "+err.Error())
+			return
+		}
+		if err := player.QueueEntries(entries, playback.QueueNow); err != nil {
+			helper.MsgDispatch(player.Client, isPrivate, sender, "Not Added: "+err.Error())
+			return
+		}
+		helper.MsgDispatch(player.Client, isPrivate, sender, formatQueuedMsg("Playing", entries))
+		return
+	}
+
 	err := player.PlayNow(track)
 	if err != nil {
 		helper.MsgDispatch(player.Client, isPrivate, sender, "Not Added: "+err.Error())
 		return
 	}
+}
+
+func playNextCmd(player *playback.Player, sender string, isPrivate bool, arg string) {
+	if entries, handled, err := resolveChatEntries(arg, DefaultMaxChatAdd); handled {
+		if err != nil {
+			helper.MsgDispatch(player.Client, isPrivate, sender, "Not Added: "+err.Error())
+			return
+		}
+		if err := player.QueueEntries(entries, playback.QueueNext); err != nil {
+			helper.MsgDispatch(player.Client, isPrivate, sender, "Not Added: "+err.Error())
+			return
+		}
+		helper.MsgDispatch(player.Client, isPrivate, sender, formatQueuedMsg("Added next", entries))
+		return
+	}
+
+	err := player.Playlist.AddNext(arg)
+	if err != nil {
+		helper.MsgDispatch(player.Client, isPrivate, sender, "Not Added: "+err.Error())
+		return
+	}
+	helper.MsgDispatch(player.Client, isPrivate, sender, "Added: "+player.Playlist.GetNextHuman())
 }
 
 func toggleRadio(player *playback.Player, sender string, isPrivate bool) {
@@ -161,6 +196,19 @@ func getCommandAndArg(msg, name string, conf *database.Config) (command, arg str
 func play(id string, sender string, isPrivate bool, player *playback.Player) {
 	if id == "" {
 		player.PlayCurrent() // returns if playing already
+		return
+	}
+
+	if entries, handled, err := resolveChatEntries(id, DefaultMaxChatAdd); handled {
+		if err != nil {
+			helper.MsgDispatch(player.Client, isPrivate, sender, err.Error())
+			return
+		}
+		if err := player.QueueEntries(entries, playback.QueueEnd); err != nil {
+			helper.MsgDispatch(player.Client, isPrivate, sender, err.Error())
+			return
+		}
+		helper.MsgDispatch(player.Client, isPrivate, sender, formatQueuedMsg("Queued", entries))
 		return
 	}
 
@@ -246,4 +294,138 @@ func rand(player *playback.Player, sender string, isPrivate bool, arg string) {
 	} else if !player.IsPlaying() && !hadNext {
 		player.Skip(1)
 	}
+}
+
+// parseIndexSelection parses comma-separated indices and dash ranges (e.g. "1,2,3", "1-3", "1, 4, 6")
+// up to maxTracks items. Returns isSpec=false if the input is not an index/range specification.
+func parseIndexSelection(spec string, maxTracks int) (indices []int, isSpec bool, err error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil, false, nil
+	}
+	parts := strings.Split(spec, ",")
+	for _, raw := range parts {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			return nil, false, nil
+		}
+		if dash := strings.Index(part, "-"); dash >= 0 {
+			if strings.Contains(part[dash+1:], "-") {
+				return nil, false, nil
+			}
+			aStr := strings.TrimSpace(part[:dash])
+			bStr := strings.TrimSpace(part[dash+1:])
+			start, errA := strconv.Atoi(aStr)
+			end, errB := strconv.Atoi(bStr)
+			if errA != nil || errB != nil || start < 1 || end < 1 {
+				return nil, false, nil
+			}
+			if start > end {
+				return nil, true, fmt.Errorf("invalid range %d-%d", start, end)
+			}
+			for i := start; i <= end; i++ {
+				indices = append(indices, i)
+				if len(indices) > maxTracks {
+					return nil, true, fmt.Errorf("too many tracks requested (max %d at once)", maxTracks)
+				}
+			}
+		} else {
+			n, errN := strconv.Atoi(part)
+			if errN != nil || n < 1 {
+				return nil, false, nil
+			}
+			indices = append(indices, n)
+			if len(indices) > maxTracks {
+				return nil, true, fmt.Errorf("too many tracks requested (max %d at once)", maxTracks)
+			}
+		}
+	}
+	return indices, true, nil
+}
+
+func splitURLAndSelection(arg string, maxTracks int) (rawURL string, indices []int, hasSelection bool, err error) {
+	arg = strings.TrimSpace(arg)
+	if !strings.HasPrefix(arg, "http://") && !strings.HasPrefix(arg, "https://") {
+		return "", nil, false, nil
+	}
+	space := strings.IndexAny(arg, " \t")
+	if space < 0 {
+		return arg, nil, false, nil
+	}
+	rawURL = arg[:space]
+	rest := strings.TrimSpace(arg[space+1:])
+	indices, isSpec, err := parseIndexSelection(rest, maxTracks)
+	if !isSpec {
+		return arg, nil, false, nil
+	}
+	return rawURL, indices, true, err
+}
+
+func isPlaylistURL(rawURL string) bool {
+	return strings.Contains(rawURL, "/playlist") || (strings.Contains(rawURL, "list=") && !strings.Contains(rawURL, "v="))
+}
+
+func resolveChatEntries(arg string, maxTracks int) ([]playlist.Entry, bool, error) {
+	if indices, isSpec, err := parseIndexSelection(arg, maxTracks); isSpec {
+		if err != nil {
+			return nil, true, err
+		}
+		if len(indices) == 1 {
+			return nil, false, nil // preserve single-ID lookup + search fallback
+		}
+		entries := make([]playlist.Entry, 0, len(indices))
+		for _, id := range indices {
+			t, ok := search.GetTrack(id)
+			if !ok {
+				return nil, true, fmt.Errorf("track #%d not found", id)
+			}
+			entries = append(entries, playlist.Entry{Path: t.Path, Title: t.Human})
+		}
+		return entries, true, nil
+	}
+
+	rawURL, indices, hasSel, err := splitURLAndSelection(arg, maxTracks)
+	if err != nil {
+		return nil, true, err
+	}
+	if !hasSel && !isPlaylistURL(rawURL) {
+		return nil, false, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	resolved, err := youtubedl.ResolveYtDL(ctx, rawURL, 1)
+	if err != nil {
+		return nil, true, err
+	}
+
+	if hasSel {
+		entries := make([]playlist.Entry, 0, len(indices))
+		for _, idx := range indices {
+			if idx < 1 || idx > len(resolved) {
+				return nil, true, fmt.Errorf("playlist index %d out of range (1-%d)", idx, len(resolved))
+			}
+			e := resolved[idx-1]
+			entries = append(entries, playlist.Entry{Path: e.URL, Title: e.Title})
+		}
+		return entries, true, nil
+	}
+
+	limit := len(resolved)
+	if limit > maxTracks {
+		limit = maxTracks
+	}
+	entries := make([]playlist.Entry, 0, limit)
+	for i := 0; i < limit; i++ {
+		entries = append(entries, playlist.Entry{Path: resolved[i].URL, Title: resolved[i].Title})
+	}
+	return entries, true, nil
+}
+
+func formatQueuedMsg(verb string, entries []playlist.Entry) string {
+	titles := make([]string, 0, len(entries))
+	for _, e := range entries {
+		titles = append(titles, e.Title)
+	}
+	return fmt.Sprintf("%s %d track(s): %s", verb, len(entries), strings.Join(titles, ", "))
 }

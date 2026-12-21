@@ -110,13 +110,20 @@
 
           <div id="dlp-preview-box" class="dlp-preview" hidden>
             <div class="dlp-preview-header">
-              <strong id="dlp-preview-count">0 entries</strong>
+              <div class="dlp-preview-meta">
+                <strong id="dlp-preview-count">0 entries</strong>
+                <div class="btn-group">
+                  <button type="button" id="btn-dlp-select-all" class="btn btn-sm">All</button>
+                  <button type="button" id="btn-dlp-select-none" class="btn btn-sm">None</button>
+                </div>
+              </div>
               <div class="btn-group">
-                <button type="button" id="btn-dlp-queue-end" class="btn btn-primary btn-sm">Queue All</button>
-                <button type="button" id="btn-dlp-queue-next" class="btn btn-sm">All Next</button>
-                <button type="button" id="btn-dlp-queue-now" class="btn btn-sm">Play Now</button>
+                <button type="button" id="btn-dlp-queue-end" class="btn btn-primary btn-sm">Queue Selected</button>
+                <button type="button" id="btn-dlp-queue-next" class="btn btn-sm">Selected Next</button>
+                <button type="button" id="btn-dlp-queue-now" class="btn btn-sm">Play Selected</button>
               </div>
             </div>
+            <p class="dlp-hint muted">Tip: Click checkboxes or Shift+click to select a range.</p>
             <ul id="dlp-preview-list" class="dlp-preview-list"></ul>
           </div>
         </div>

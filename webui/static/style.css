@@ -401,19 +401,52 @@ body {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   flex-wrap: wrap;
 }
 
+.dlp-preview-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dlp-hint {
+  font-size: 0.78rem;
+  margin-bottom: 8px;
+}
+
 .dlp-preview-list {
+  list-style: none;
   margin: 0;
-  padding-left: 20px;
+  padding: 0;
   max-height: 320px;
   overflow-y: auto;
   font-size: 0.85rem;
 }
 
-.dlp-preview-list li { padding: 2px 0; }
+.dlp-preview-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.dlp-preview-item:hover {
+  background: var(--surface);
+}
+
+.dlp-preview-index {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 24px;
+  text-align: right;
+  font-size: 0.78rem;
+}
 
 /* Internet Radio Mode */
 .radio-banner {
