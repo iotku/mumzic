@@ -40,6 +40,7 @@ type State struct {
 	QueueTotal       int             `json:"queue_total"`
 	Queue            []playlist.Item `json:"queue"`
 	Station          *radio.Station  `json:"station"`
+	StationTrack     string          `json:"station_track,omitempty"`
 	Stations         []radio.Station `json:"stations"`
 	LibraryAvailable bool            `json:"library_available"`
 }
@@ -163,6 +164,7 @@ func (s *Server) State() State {
 		QueueTotal:       total,
 		Queue:            items,
 		Station:          s.ctrl.GetActiveStation(),
+		StationTrack:     s.ctrl.GetStationTrack(),
 		Stations:         s.stations.List(),
 		LibraryAvailable: s.library.Available(),
 	}

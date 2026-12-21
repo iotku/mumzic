@@ -27,6 +27,7 @@ type Controller interface {
 	SetVolume(v float32)
 	Elapsed() time.Duration
 	GetActiveStation() *radio.Station
+	GetStationTrack() string
 	QueueSnapshot(max int) (items []playlist.Item, position int, total int)
 
 	Resume() error

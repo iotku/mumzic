@@ -25,8 +25,9 @@ type fakeCtrl struct {
 	playing    bool
 	localRadio bool
 	volume     float32
-	station    *radio.Station
-	list       playlist.List
+	station      *radio.Station
+	stationTrack string
+	list         playlist.List
 	onChange   func()
 }
 
@@ -68,6 +69,11 @@ func (f *fakeCtrl) GetActiveStation() *radio.Station {
 	}
 	st := *f.station
 	return &st
+}
+func (f *fakeCtrl) GetStationTrack() string {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.stationTrack
 }
 func (f *fakeCtrl) SetVolume(v float32) {
 	f.mu.Lock()
@@ -329,6 +335,14 @@ func TestInternetRadioModePreservesQueue(t *testing.T) {
 	}
 	if ctrl.GetMode() != ModeInternetRadio || !ctrl.IsPlaying() || ctrl.list.Size() != 2 {
 		t.Fatalf("radio mode did not preserve queue: mode=%s playing=%v size=%d", ctrl.GetMode(), ctrl.IsPlaying(), ctrl.list.Size())
+	}
+
+	ctrl.mu.Lock()
+	ctrl.stationTrack = "Artist - Live Track"
+	ctrl.mu.Unlock()
+	stateRec := doReq(t, srv, http.MethodGet, "/api/state", nil)
+	if !strings.Contains(stateRec.Body.String(), `"station_track":"Artist - Live Track"`) {
+		t.Fatalf("expected station_track in state, got %s", stateRec.Body.String())
 	}
 
 	// Switch back to queue mode

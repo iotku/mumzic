@@ -85,8 +85,15 @@
       placeholderEl.hidden = false;
       lastCoverPath = "";
       if (state.station) {
-        titleEl.textContent = state.station.name;
-        subEl.textContent = state.station.genre || state.station.url;
+        if (state.station_track) {
+          titleEl.textContent = state.station_track;
+          subEl.textContent = state.station.genre
+            ? `${state.station.name} · ${state.station.genre}`
+            : state.station.name;
+        } else {
+          titleEl.textContent = state.station.name;
+          subEl.textContent = state.station.genre || state.station.url;
+        }
         sourceEl.textContent = "Internet Radio";
         sourceEl.hidden = false;
       } else {

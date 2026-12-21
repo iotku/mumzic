@@ -55,6 +55,7 @@ type Player struct {
 
 	mode          string
 	activeStation *radio.Station
+	stationTrack  string
 	onChange      func()
 }
 
@@ -173,6 +174,13 @@ func (player *Player) GetActiveStation() *radio.Station {
 	return &st
 }
 
+// GetStationTrack returns the live ICY track title announced by the active station, if any.
+func (player *Player) GetStationTrack() string {
+	player.mu.RLock()
+	defer player.mu.RUnlock()
+	return player.stationTrack
+}
+
 // SetMode switches between queue and internet radio mode. Whatever is currently playing is stopped,
 // but the queue (and its position) is preserved.
 func (player *Player) SetMode(mode string) error {
@@ -186,6 +194,7 @@ func (player *Player) SetMode(mode string) error {
 	player.mu.Lock()
 	player.mode = mode
 	player.activeStation = nil
+	player.stationTrack = ""
 	player.mu.Unlock()
 	player.NotifyChange()
 	return nil
@@ -264,6 +273,9 @@ func (player *Player) WaitForStop() {
 
 	if player.GetMode() == ModeInternetRadio { // stream dropped, don't touch the queue
 		log.Println("Internet radio stream ended")
+		player.mu.Lock()
+		player.stationTrack = ""
+		player.mu.Unlock()
 		player.markStopped()
 		helper.SetComment(player.Client, "Not Playing.")
 		player.NotifyChange()
@@ -351,6 +363,9 @@ func (player *Player) Stop(shouldStop bool) {
 	} else {
 		player.markStopped()
 	}
+	player.mu.Lock()
+	player.stationTrack = ""
+	player.mu.Unlock()
 
 	if player.stream != nil {
 		player.ensureStreamStopped()
@@ -414,35 +429,67 @@ func (player *Player) PlayStation(station radio.Station) error {
 	player.mode = ModeInternetRadio
 	st := station
 	player.activeStation = &st
+	player.stationTrack = ""
 	player.mu.Unlock()
 
 	var source gumbleffmpeg.Source
+	var closeOnErr func()
 	if station.UseYtDLP {
 		source = youtubedl.GetYtDLSource(station.URL)
 	} else {
-		source = gumbleffmpeg.SourceFile(station.URL) // ffmpeg reads http(s) streams directly
+		onTrack := func(title string) {
+			player.mu.Lock()
+			active := player.mode == ModeInternetRadio && player.activeStation != nil && player.activeStation.ID == st.ID
+			if active {
+				player.stationTrack = title
+			}
+			player.mu.Unlock()
+			if !active {
+				return
+			}
+			player.NotifyChange()
+			msg := radioNowPlaying(st, title)
+			helper.ChanMsg(player.Client, msg)
+			helper.SetComment(player.Client, msg)
+		}
+		rc, err := radio.OpenStream(context.Background(), station.URL, onTrack)
+		if errors.Is(err, radio.ErrPlaylistStream) {
+			source = gumbleffmpeg.SourceFile(station.URL)
+		} else if err != nil {
+			player.NotifyChange()
+			return err
+		} else {
+			source = gumbleffmpeg.SourceReader(rc)
+			closeOnErr = func() { _ = rc.Close() }
+		}
 	}
 	player.stream = gumbleffmpeg.New(player.Client, source)
 	player.stream.Volume = player.Volume
 	if err := player.stream.Play(); err != nil {
+		if closeOnErr != nil {
+			closeOnErr()
+		}
 		player.NotifyChange()
 		return err
 	}
 
 	player.markPlaying()
 	player.NotifyChange()
-	msg := radioNowPlaying(station)
+	msg := radioNowPlaying(station, player.GetStationTrack())
 	helper.ChanMsg(player.Client, msg)
 	helper.SetComment(player.Client, msg)
 	go player.WaitForStop()
 	return nil
 }
 
-func radioNowPlaying(station radio.Station) string {
+func radioNowPlaying(station radio.Station, track string) string {
 	var b strings.Builder
 	b.WriteString("<h2><u>Now Playing</u></h2><table><tr><td><b>Internet Radio:</b> ")
 	b.WriteString(html.EscapeString(station.Name))
 	b.WriteString("</td></tr>")
+	if track != "" {
+		b.WriteString("<tr><td><b>Track:</b> " + html.EscapeString(track) + "</td></tr>")
+	}
 	if station.Genre != "" {
 		b.WriteString("<tr><td>" + html.EscapeString(station.Genre) + "</td></tr>")
 	}
