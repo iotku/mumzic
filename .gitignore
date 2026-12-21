@@ -9,3 +9,4 @@ playlists/
 whitelist.txt
 .env
 config.db.old
+flake.lock
