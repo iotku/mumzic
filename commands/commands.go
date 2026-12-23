@@ -2,250 +2,324 @@ package commands
 
 import (
 	"fmt"
+	"html"
+	"log"
 	"math"
+	"runtime/debug"
 	"strconv"
-	"strings"
 
 	"github.com/iotku/mumzic/database"
 	"github.com/iotku/mumzic/helper"
 	"github.com/iotku/mumzic/messages"
 	"github.com/iotku/mumzic/playback"
+	"github.com/iotku/mumzic/playlist"
 	"github.com/iotku/mumzic/search"
 	"github.com/iotku/mumzic/youtubedl"
+	"layeh.com/gumble/gumble"
 )
 
-const noLocalTracks = "No local tracks available."
+const maxWaiting = 16 // commands which may wait in line before we refuse any more
 
-func IsCommand(message string, isPrivate bool, username string, config *database.Config) bool {
-	message = strings.TrimSpace(message)
-	return strings.HasPrefix(message, config.Prefix) || strings.HasPrefix(message, username) || isPrivate
+// Dispatcher runs the commands sent by users in the order they've been received.
+//
+// Commands adding tracks may take several seconds to look them up, so these have their own queue in order to not
+// delay the others.
+type Dispatcher struct {
+	client   *gumble.Client
+	player   *playback.Player
+	prefix   string
+	maxLines int
+
+	immediate chan func()
+	lookups   chan func()
 }
 
-func CommandDispatch(player *playback.Player, msg string, isPrivate bool, sender string) {
-	helper.DebugPrintln("IsPlaying:", player.IsPlaying(), "Len:", len(player.Playlist.Playlist), "Count", player.Playlist.Count(), "PlPos:", player.Playlist.Position, "HasNext:", player.Playlist.HasNext())
-	command, arg := getCommandAndArg(msg, player.Client.Self.Name, player.Config)
+// request is a single command sent by a user
+type request struct {
+	*Dispatcher
+	command, arg string
+	isPrivate    bool
+	sender       string
+}
 
-	switch command {
+func NewDispatcher(client *gumble.Client, player *playback.Player, config database.Config) *Dispatcher {
+	dispatcher := &Dispatcher{
+		client:    client,
+		player:    player,
+		prefix:    config.Prefix,
+		maxLines:  max(config.MaxLines, 1),
+		immediate: make(chan func(), maxWaiting),
+		lookups:   make(chan func(), maxWaiting),
+	}
+	go work(dispatcher.immediate)
+	go work(dispatcher.lookups)
+	return dispatcher
+}
+
+func work(jobs <-chan func()) {
+	for job := range jobs {
+		run(job)
+	}
+}
+
+// run keeps a bug in a single command from taking down the whole bot
+func run(job func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[error] command panicked: %v\n%s", r, debug.Stack())
+		}
+	}()
+	job()
+}
+
+// Dispatch runs the command contained in msg, if there is any. It doesn't wait for the command to complete.
+func (dispatcher *Dispatcher) Dispatch(msg string, isPrivate bool, sender string) {
+	command, arg := parseCommand(msg, dispatcher.client.Self.Name, dispatcher.prefix, isPrivate)
+	if command == "" {
+		return
+	}
+
+	req := &request{Dispatcher: dispatcher, command: command, arg: arg, isPrivate: isPrivate, sender: sender}
+	jobs, job := dispatcher.immediate, req.run
+	if lookup := req.lookup(); lookup != nil {
+		jobs, job = dispatcher.lookups, lookup
+	}
+
+	select {
+	case jobs <- job:
+	default:
+		req.reply("Too many requests, please try again later.")
+	}
+}
+
+// reply answers in the same way the command was received. msg may contain HTML.
+func (req *request) reply(msg string) {
+	helper.MsgDispatch(req.client, req.isPrivate, req.sender, msg)
+}
+
+func (req *request) replyError(prefix string, err error) {
+	req.reply(prefix + html.EscapeString(err.Error()))
+}
+
+// lookup returns the function for commands which add tracks, or nil for any other
+func (req *request) lookup() func() {
+	switch req.command {
 	case "play", "add":
-		play(arg, sender, isPrivate, player)
+		if req.arg != "" {
+			return req.add
+		}
 	case "playnow":
-		playNow(player, sender, isPrivate, arg)
+		return req.playNow
 	case "playnext", "addnext":
-		err := player.Playlist.AddNext(arg)
-		if err != nil {
-			helper.MsgDispatch(player.Client, isPrivate, sender, "Not Added: "+err.Error())
-			return
-		}
-
-		helper.MsgDispatch(player.Client, isPrivate, sender, "Added: "+player.Playlist.GetNextHuman())
-	case "stop":
-		player.Stop(true)
-	case "skip", "next":
-		skip(player, sender, isPrivate, arg)
-	case "vol", "volume":
-		vol(player, sender, isPrivate, arg)
-	case "list":
-		list(player, sender, isPrivate)
-	case "retarget":
-		player.TargetUsers()
-	case "target":
-		player.AddTarget(sender)
-	case "untarget":
-		player.RemoveTarget(sender)
-	case "help":
-		helper.MsgDispatch(player.Client, isPrivate, sender,
-			"https://github.com/iotku/mumzic/blob/master/USAGE.md")
+		return req.addNext
 	case "rand", "random":
-		rand(player, sender, isPrivate, arg)
+		return req.addRandom
+	}
+	return nil
+}
+
+func (req *request) run() {
+	switch req.command {
+	case "play", "add":
+		req.player.Resume()
+	case "stop":
+		req.player.Stop()
+	case "skip", "next":
+		req.skip()
+	case "vol", "volume":
+		req.volume()
+	case "list":
+		req.list()
+	case "retarget":
+		req.player.UpdateTargets()
+		req.reply("Updated audio targets.")
+	case "target":
+		req.player.AddTarget(req.sender)
+	case "untarget":
+		if user := helper.FindUser(req.client, req.sender); user != nil {
+			req.player.RemoveTarget(user.Session)
+		}
+	case "help":
+		req.reply("https://github.com/iotku/mumzic/blob/master/USAGE.md")
 	case "radio":
-		toggleRadio(player, sender, isPrivate)
+		req.toggleRadio()
 	case "search", "find":
-		find(player, sender, isPrivate, arg)
+		req.find()
 	case "saveconf":
-		player.Config.Channel = player.Client.Self.Channel.Name
-		player.Config.Save()
+		if err := req.player.SaveConfig(); err != nil {
+			req.replyError("Error: ", err)
+			return
+		}
+		req.reply("Saved configuration.")
 	case "reload":
-		helper.LogErr(youtubedl.LoadAllowedURLPrefixesFromFile(), "YTDL Reload")
+		if err := youtubedl.LoadAllowedURLPrefixesFromFile(); err != nil {
+			req.replyError("Keeping the previous whitelist: ", err)
+			return
+		}
+		req.reply("Reloaded whitelist.")
 	case "more":
-		helper.MsgDispatch(player.Client, isPrivate, sender, messages.GetMoreTable(sender, player.Config.MaxLines))
+		req.reply(messages.GetMoreTable(req.sender, req.maxLines))
 	case "less":
-		helper.MsgDispatch(player.Client, isPrivate, sender, messages.GetLessTable(sender, player.Config.MaxLines))
+		req.reply(messages.GetLessTable(req.sender, req.maxLines))
 	case "summon":
-		joinUserChannel(player, sender)
+		req.summon()
 	case "uinfo":
-		helper.MsgDispatch(player.Client, isPrivate, sender, player.Client.Self.Hash)
+		req.reply(req.client.Self.Hash)
 	}
 }
 
-func skip(player *playback.Player, sender string, isPrivate bool, arg string) {
-	if player.IsRadio {
-		id, ok := search.RandomTrackID()
-		if !ok {
-			player.IsRadio = false
-			player.Stop(true)
-			helper.MsgDispatch(player.Client, isPrivate, sender, noLocalTracks)
-			return
-		}
-		playNow(player, sender, isPrivate, strconv.Itoa(id))
-		return
-	}
-
-	value, err := strconv.Atoi(arg)
-	if arg == "" {
-		player.Skip(1)
-	} else if err != nil || value < 1 {
-		helper.MsgDispatch(player.Client, isPrivate, sender, "Invalid skip amount, must be 1 or more.")
-	} else {
-		player.Skip(value)
-	}
-}
-
-func playNow(player *playback.Player, sender string, isPrivate bool, track string) {
-	err := player.PlayNow(track)
+func (req *request) add() {
+	track, err := playlist.Resolve(req.arg)
 	if err != nil {
-		helper.MsgDispatch(player.Client, isPrivate, sender, "Not Added: "+err.Error())
+		req.replyError("Not Added: ", err)
 		return
 	}
+	req.reply("Queued: " + html.EscapeString(track.Human))
+	if req.player.DisableRadio() {
+		req.reply("Disabled Radio Mode.")
+	}
+	req.player.Enqueue(track)
 }
 
-func toggleRadio(player *playback.Player, sender string, isPrivate bool) {
-	if !player.IsRadio {
-		id, ok := search.RandomTrackID()
-		if !ok {
-			helper.MsgDispatch(player.Client, isPrivate, sender, noLocalTracks)
-			return
-		}
-		helper.MsgDispatch(player.Client, isPrivate, sender, "Enabled Radio Mode, Shuffling forever.")
-		player.IsRadio = true
-		if !player.IsPlaying() {
-			playNow(player, sender, isPrivate, strconv.Itoa(id))
-		}
-	} else {
-		player.IsRadio = false
-		helper.MsgDispatch(player.Client, isPrivate, sender, "Disabled Radio Mode.")
-	}
-}
-
-func joinUserChannel(player *playback.Player, sender string) {
-	client := player.Client
-	user := client.Users.Find(sender)
-	if user == nil || user.Channel == nil {
-		return
-	}
-
-	chanTarget := user.Channel
-
-	client.Self.Move(chanTarget)
-	if client.Self.Channel == chanTarget {
-		player.TargetUsers()
-	}
-}
-
-func getCommandAndArg(msg, name string, conf *database.Config) (command, arg string) {
-	var skipUserName = 0
-	msg = strings.TrimSpace(msg)
-	if strings.HasPrefix(msg, conf.Prefix) {
-		msg = msg[len(conf.Prefix):]
-	} else if strings.HasPrefix(msg, name) {
-		skipUserName = 1
-	}
-
-	split := strings.Split(msg, " ")
-	for i := 1 + skipUserName; i < len(split); i++ {
-		arg += split[i] + " "
-	}
-	if strings.HasPrefix(msg, name) && len(split) == 1 {
-		return "", ""
-	}
-	return strings.ToLower(split[skipUserName]), strings.TrimSpace(arg)
-}
-
-func play(id string, sender string, isPrivate bool, player *playback.Player) {
-	if id == "" {
-		player.PlayCurrent() // returns if playing already
-		return
-	}
-
-	var playNext bool
-	if !player.Playlist.IsEmpty() && !player.Playlist.HasNext() {
-		playNext = true
-	}
-
-	human, err := player.Playlist.AddToQueue(id)
+func (req *request) playNow() {
+	track, err := playlist.Resolve(req.arg)
 	if err != nil {
-		helper.MsgDispatch(player.Client, isPrivate, sender, err.Error())
+		req.replyError("Not Added: ", err)
 		return
 	}
-	helper.MsgDispatch(player.Client, isPrivate, sender, "Queued: "+human)
-
-	if player.IsRadio {
-		toggleRadio(player, sender, isPrivate)
-	}
-
-	if !player.IsPlaying() && playNext {
-		player.Skip(1)
-	}
-	player.PlayCurrent()
+	req.player.PlayNow(track)
 }
 
-func vol(player *playback.Player, sender string, isPrivate bool, arg string) {
-	if arg != "" {
-		argInt, err := strconv.Atoi(arg)
-		if err != nil || argInt <= 0 || argInt > 100 {
-			helper.MsgDispatch(player.Client, isPrivate, sender, "Invalid Volume: Valid range <b>[1-100]</b>")
-			return
-		}
-		player.SetVolume(0.01 * float32(argInt))
+func (req *request) addNext() {
+	track, err := playlist.Resolve(req.arg)
+	if err != nil {
+		req.replyError("Not Added: ", err)
+		return
 	}
-	helper.MsgDispatch(player.Client, isPrivate, sender, "Current Volume: "+fmt.Sprintf("%d", int(math.Ceil(float64(player.Volume*100)))))
+	req.player.EnqueueNext(track)
+	req.reply("Added: " + html.EscapeString(track.Human))
 }
 
-func list(player *playback.Player, sender string, isPrivate bool) {
-	playlist := player.Playlist.GetList(player.Playlist.Count())
-
-	output := messages.MakeTable("Playlist", "# Track Name")
-	messages.SaveMoreRows(sender, player.Config.MaxLines, playlist, output)
-	output.AddRow("---")
-	output.AddRow(strconv.Itoa(player.Playlist.Count()) + " Track(s) queued.")
-
-	helper.MsgDispatch(player.Client, isPrivate, sender, output.String())
-}
-
-func find(player *playback.Player, sender string, isPrivate bool, arg string) {
-	results := search.FindArtistTitle(arg)
-
-	output := messages.MakeTable("Search Results")
-	messages.SaveMoreRows(sender, player.Config.MaxLines, results, output)
-
-	helper.MsgDispatch(player.Client, isPrivate, sender, output.String())
-}
-
-func rand(player *playback.Player, sender string, isPrivate bool, arg string) {
-	value, err := strconv.Atoi(arg)
-	if err != nil || value < 1 {
-		value = 1
-	} else if value > player.Config.MaxLines {
-		value = player.Config.MaxLines
+func (req *request) addRandom() {
+	amount, err := strconv.Atoi(req.arg)
+	if err != nil {
+		amount = 1
 	}
-
-	plistOrigSize := player.Playlist.Size()
-	hadNext := player.Playlist.HasNext()
+	tracks, err := playlist.Random(min(max(amount, 1), req.maxLines))
+	if err == nil && len(tracks) == 0 {
+		err = playback.ErrNoLocalTracks
+	}
+	if err != nil {
+		req.replyError("Not Added: ", err)
+		return
+	}
 
 	output := messages.MakeTable("Randomly Added")
-	idList := search.GetRandomTrackIDs(value)
-	for _, v := range idList {
-		human := player.Playlist.QueueID(v)
-		if human != "" {
-			output.AddRow("Added: <b>" + human + "</b>")
-		} else {
-			output.AddRow("Error: <b>" + "failed to add ID#" + strconv.Itoa(v) + "</b>")
+	for _, track := range tracks {
+		output.AddRow("Added: <b>" + html.EscapeString(track.Human) + "</b>")
+	}
+	req.reply(output.String())
+	req.player.Enqueue(tracks...)
+}
+
+func (req *request) skip() {
+	amount := 1
+	if req.arg != "" {
+		var err error
+		if amount, err = strconv.Atoi(req.arg); err != nil || amount < 1 {
+			req.reply("Invalid amount of tracks to skip, must be 1 or more.")
+			return
 		}
 	}
-	helper.MsgDispatch(player.Client, isPrivate, sender, output.String())
 
-	if !player.IsPlaying() && plistOrigSize == 0 {
-		player.PlayCurrent()
-	} else if !player.IsPlaying() && !hadNext {
-		player.Skip(1)
+	skipped, available := req.player.Skip(amount)
+	if skipped == 1 && amount > available && available > 0 {
+		req.reply(tooManySkipped(available))
 	}
+}
+
+func tooManySkipped(available int) string {
+	if available == 1 {
+		return "Only 1 track left, so I skipped just one."
+	}
+	return fmt.Sprintf("Only %d tracks left, so I skipped just one.", available)
+}
+
+func (req *request) toggleRadio() {
+	if req.player.DisableRadio() {
+		req.reply("Disabled Radio Mode.")
+		return
+	}
+	if err := req.player.EnableRadio(); err != nil {
+		req.replyError("Can't enable Radio Mode: ", err)
+		return
+	}
+	req.reply("Enabled Radio Mode, Shuffling forever.")
+}
+
+// summon moves the bot to the channel of the sender. Targets are updated once the server has actually moved us.
+func (req *request) summon() {
+	var channel *gumble.Channel
+	req.client.Do(func() {
+		if user := req.client.Users.Find(req.sender); user != nil {
+			channel = user.Channel
+		}
+	})
+	if channel != nil {
+		helper.Move(req.client, channel)
+	}
+}
+
+func (req *request) volume() {
+	if req.arg != "" {
+		value, err := strconv.Atoi(req.arg)
+		if err != nil || value <= 0 || value > 100 {
+			req.reply("Invalid Volume: Valid range <b>[1-100]</b>")
+			return
+		}
+		req.player.SetVolume(0.01 * float32(value))
+	}
+	req.reply("Current Volume: " + strconv.Itoa(volumePercent(req.player.Volume())))
+}
+
+func volumePercent(volume float32) int {
+	return int(math.Round(float64(volume) * 100))
+}
+
+func (req *request) list() {
+	tracks := req.player.Remaining()
+	rows := make([]string, len(tracks))
+	for i, track := range tracks {
+		rows[i] = html.EscapeString(track.Human)
+	}
+
+	output := messages.MakeTable("Playlist", "# Track Name")
+	messages.SaveMoreRows(req.sender, req.maxLines, rows, output)
+	output.AddRow("---")
+	output.AddRow(strconv.Itoa(len(tracks)) + " Track(s) queued.")
+	req.reply(output.String())
+}
+
+func (req *request) find() {
+	if req.arg == "" {
+		req.reply("Nothing to search for, please provide an artist or title.")
+		return
+	}
+	results, hasMore, err := search.FindArtistTitle(req.arg)
+	if err != nil {
+		req.replyError("Search failed: ", err)
+		return
+	}
+	for i := range results {
+		results[i] = html.EscapeString(results[i])
+	}
+
+	output := messages.MakeTable("Search Results")
+	messages.SaveMoreRows(req.sender, req.maxLines, results, output)
+	if len(results) == 0 {
+		output.AddRow("No local tracks found.")
+	} else if hasMore {
+		output.AddRow(fmt.Sprintf("Only the first %d results are available, try a more specific search.", search.MaxResults))
+	}
+	req.reply(output.String())
 }

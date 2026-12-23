@@ -3,229 +3,235 @@ package playlist
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
-	"strings"
 
-	"github.com/iotku/mumzic/helper"
 	"github.com/iotku/mumzic/search"
 	"github.com/iotku/mumzic/youtubedl"
 )
 
-const Directory = "playlists/" // Directory for saving/loading playlists
+const directory = "playlists" // Directory for saving/loading playlists, inside of the data directory
 
-// List contains a 2D slice of "Human Friendly" titles and raw paths as well as its position along the playlist
+// Track is something which can be played
+type Track struct {
+	Path  string // Filesystem path or URL
+	Human string // "Human Friendly" title
+}
+
+type state int
+
+const (
+	pending  state = iota // hasn't been played yet
+	started               // is playing, or was stopped before its end
+	finished              // played until its end or was skipped
+)
+
+// List is a queue of tracks beginning with the current one, which remains until there is another to take its place.
+// It's not safe for concurrent use, playback.Player takes care of that.
 type List struct {
-	Playlist [][]string
-	Position int
+	tracks []Track
+	state  state // of the current track
 }
 
-func (list *List) Save(hostname string) {
-	var saveList [][]string
-	for i := list.Position; i < len(list.Playlist); i++ {
-		saveList = append(saveList, list.Playlist[i])
+// Current returns the current track, or false if the playlist is empty.
+func (list *List) Current() (Track, bool) {
+	if len(list.tracks) == 0 {
+		return Track{}, false
 	}
+	return list.tracks[0], true
+}
 
-	if saveList == nil {
-		return
+// Remaining returns the tracks which haven't finished playing.
+func (list *List) Remaining() []Track {
+	tracks := list.tracks
+	if list.state == finished && len(tracks) > 0 {
+		tracks = tracks[1:]
 	}
+	return append([]Track(nil), tracks...)
+}
 
-	output, err := json.Marshal(saveList)
+// Upcoming returns how many tracks there are after the current one.
+func (list *List) Upcoming() int {
+	return max(len(list.tracks)-1, 0)
+}
+
+// IsPending returns whether the current track hasn't been played yet.
+func (list *List) IsPending() bool {
+	return len(list.tracks) > 0 && list.state == pending
+}
+
+// IsFinished returns whether the current track was played until its end or skipped.
+func (list *List) IsFinished() bool {
+	return len(list.tracks) > 0 && list.state == finished
+}
+
+// MarkStarted notes that the current track is being played.
+func (list *List) MarkStarted() {
+	list.state = started
+}
+
+// MarkFinished notes that the current track is done.
+func (list *List) MarkFinished() {
+	list.state = finished
+}
+
+// Add adds tracks to the end of the playlist.
+func (list *List) Add(tracks ...Track) {
+	list.insert(len(list.tracks), tracks...)
+}
+
+// AddNext adds a track to play directly after the current one.
+func (list *List) AddNext(track Track) {
+	list.insert(min(1, len(list.tracks)), track)
+}
+
+// Interrupt makes track the current one. The previous one is replaced, unless it hasn't been played yet.
+func (list *List) Interrupt(track Track) {
+	if len(list.tracks) > 0 && list.state != pending {
+		list.tracks = list.tracks[1:]
+	}
+	list.insert(0, track)
+	list.state = pending
+}
+
+func (list *List) insert(index int, tracks ...Track) {
+	if len(list.tracks) == 0 {
+		list.state = pending
+	}
+	combined := make([]Track, 0, len(list.tracks)+len(tracks))
+	combined = append(combined, list.tracks[:index]...)
+	combined = append(combined, tracks...)
+	list.tracks = append(combined, list.tracks[index:]...)
+}
+
+// Skip moves forward by amount and returns how many tracks were skipped. When there are less than that, it only moves
+// forward by one, so a typo doesn't throw away the whole playlist.
+func (list *List) Skip(amount int) int {
+	if amount < 1 || list.Upcoming() == 0 {
+		return 0
+	}
+	if amount > list.Upcoming() {
+		amount = 1
+	}
+	list.tracks = list.tracks[amount:]
+	list.state = pending
+	return amount
+}
+
+// Save writes the remaining tracks to disk, to be restored by Load. hostname is considered a trusted source.
+func (list *List) Save(dataDir, hostname string) error {
+	saved := [][]string{}
+	for _, track := range list.Remaining() {
+		saved = append(saved, []string{track.Path, track.Human})
+	}
+	output, err := json.Marshal(saved)
 	if err != nil {
-		log.Fatalln("failed to marshal playlist json")
+		return fmt.Errorf("saving playlist: %w", err)
 	}
 
-	if _, err := os.Stat(Directory); os.IsNotExist(err) {
-		if err = os.Mkdir(Directory, 0700); err != nil {
-			log.Fatalln("failed to create"+Directory+"directory:", err)
-		}
-	}
-	if fileInfo, _ := os.Stat(Directory); !fileInfo.IsDir() {
-		log.Fatalln("Playlist path, ", Directory, "is not a directory.")
+	dir := filepath.Join(dataDir, directory)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("saving playlist: %w", err)
 	}
 
-	if err := os.WriteFile(Directory+hostname, output, 0600); err != nil {
-		log.Fatalln("Failed to write playlist file:", err.Error())
+	// Replace the file as a whole, so we're never left with half of a playlist
+	path := filepath.Join(dir, hostname)
+	if err := os.WriteFile(path+".tmp", output, 0600); err != nil {
+		return fmt.Errorf("saving playlist: %w", err)
 	}
-}
-
-func (list *List) Load(hostname string) {
-	if _, err := os.Open(Directory + hostname); //#nosec G304 - hostname considered rusted source
-	err == nil {
-		file, err := os.ReadFile(Directory + hostname) //#nosec G304 - hostname considered rusted source
-		if err != nil {
-			log.Fatalln(err.Error())
-		}
-		var pList [][]string
-		err = json.Unmarshal(file, &pList)
-		if err != nil {
-			log.Fatalln("json Unmarshal failed", err.Error())
-		}
-		log.Println("Applying previous playlist file.")
-		list.Playlist = pList
+	if err := os.Rename(path+".tmp", path); err != nil {
+		return fmt.Errorf("saving playlist: %w", err)
 	}
-}
-
-// GetCurrentPath gets the raw path for the current item in the playlist
-func (list *List) GetCurrentPath() string {
-	return list.Playlist[list.Position][0]
-}
-
-// GetCurrentHuman gets the "Human Friendly" title for the current item in the playlist
-func (list *List) GetCurrentHuman() string {
-	return list.Playlist[list.Position][1]
-}
-
-func (list *List) GetNextHuman() string {
-	if len(list.Playlist) == 0 {
-		return ""
-	} else if len(list.Playlist) == list.Position+1 {
-		return list.Playlist[list.Position][1]
-	}
-	return list.Playlist[list.Position+1][1]
-}
-
-// GetList returns a list of items from the current to the end of the playlist
-// Note: Older items aren't removed immediately however aren't guaranteed to remain forever.
-func (list *List) GetList(max int) []string {
-	var trackList []string
-	for i := list.Position; i < list.Position+max; i++ {
-		if list.Position+max > list.Size() {
-			return trackList
-		}
-		trackList = append(trackList, list.Playlist[i][1])
-	}
-
-	return trackList
-}
-
-// HasNext returns true if there is another item remaining in the playlist
-func (list *List) HasNext() bool {
-	return len(list.Playlist) > list.Position+1
-}
-
-// Next shifts the playlist position forward by one if there is at least one more item in the playlist remaining
-func (list *List) Next() string {
-	if !list.HasNext() {
-		return ""
-	}
-	list.Position++
-	return list.GetCurrentPath()
-}
-
-// Skip moves the position by amount, generally this should be called by a playback.Player
-func (list *List) Skip(amount int) string {
-	if amount < 1 || !list.HasNext() {
-		return ""
-	}
-
-	if list.Position+amount >= list.Size() {
-		amount = 1 // only skip one track
-	}
-	list.Position += amount
-	return list.GetCurrentPath()
-}
-
-// Size returns an int of how many items the playlist contains
-func (list *List) Size() int {
-	return len(list.Playlist)
-}
-
-// IsEmpty returns whether the playlist contains any elements.
-func (list *List) IsEmpty() bool {
-	return len(list.Playlist) == 0
-}
-
-// AddToQueue ads either a filesystem ID or internet URL onto the Playlist queue. On success, it returns a human friendly
-// title and err is nil. On failure (ID not found or not whitelisted URL) returns empty string "" and a respective error.
-func (list *List) AddToQueue(path string) (string, error) {
-	human, path, err := getHumanAndPath(path) // NOTE: we check for whitelist urls here
-	if err != nil {
-		return "", err
-	} else if path == "" {
-		return "", errors.New("nothing added. (Invalid ID?)")
-	}
-
-	if strings.HasPrefix(path, "http") {
-		list.queueYT(path, human)
-	} else {
-		list.pAdd(path, human)
-	}
-
-	return human, nil
-}
-
-// AddNext adds a song to play directly after the current song in the Playlist
-func (list *List) AddNext(arg string) error {
-	human, path, err := getHumanAndPath(arg)
-	if err != nil {
-		return err
-	}
-	if list.Count() <= 1 || !list.HasNext() {
-		list.pAdd(path, human)
-		return nil
-	}
-
-	var newList [][]string
-	newList = append(newList, list.Playlist[list.Position])
-	newList = append(newList, []string{path, human})
-	newList = append(newList, list.Playlist[list.Position+1:]...)
-
-	// Copy New Playlist
-	list.Playlist = newList
-	list.Position = 0
-
 	return nil
 }
 
-func getHumanAndPath(arg string) (human, path string, err error) {
-	path = helper.StripHTMLTags(arg) // TODO: Might be redundant now that we Strip message beforehand
-	if strings.HasPrefix(path, "http") && youtubedl.IsWhiteListedURL(path) == true {
-		human, err = youtubedl.GetYtDLTitle(path)
-		return
-	} else if strings.HasPrefix(path, "http") {
-		return "", "", errors.New("URL Doesn't meet whitelist")
+// Load replaces the playlist with the one written by Save, if there is any.
+func (list *List) Load(dataDir, hostname string) error {
+	file, err := os.ReadFile(filepath.Join(dataDir, directory, hostname)) // #nosec G304 -- hostname considered trusted source
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("loading playlist: %w", err)
 	}
 
-	// Try to parse as ID first
-	if id, parseErr := strconv.Atoi(path); parseErr == nil {
-		human, path = search.GetTrackById(id)
-		if path != "" {
-			return
+	var saved [][]string
+	if err := json.Unmarshal(file, &saved); err != nil {
+		return fmt.Errorf("loading playlist: %w", err)
+	}
+
+	var tracks []Track
+	for _, entry := range saved {
+		if len(entry) != 2 {
+			return fmt.Errorf("loading playlist: invalid entry %q", entry)
 		}
+		tracks = append(tracks, Track{Path: entry[0], Human: entry[1]})
 	}
-
-	// If not a valid ID, try YouTube search
-	path, err = youtubedl.SearchYouTube(arg)
-	if err == nil {
-		human, _ = youtubedl.GetYtDLTitle(path)
-		return
-	}
-
-	return "", "", errors.New("id not found and search failed")
+	log.Printf("Restored %d tracks from the previous playlist.\n", len(tracks))
+	*list = List{tracks: tracks}
+	return nil
 }
 
-func (list *List) pAdd(path, human string) {
-	list.Playlist = append(list.Playlist, []string{path, human})
+// Resolve finds the track for a filesystem ID, whitelisted URL or YouTube search. This may take several seconds.
+func Resolve(arg string) (Track, error) {
+	if arg == "" {
+		return Track{}, errors.New("no ID, URL or search provided")
+	}
+
+	if youtubedl.IsURL(arg) {
+		if !youtubedl.IsWhiteListedURL(arg) {
+			return Track{}, errors.New("URL doesn't meet whitelist")
+		}
+		human, err := youtubedl.GetYtDLTitle(arg)
+		if err != nil {
+			return Track{}, err
+		}
+		return Track{Path: arg, Human: human}, nil
+	}
+
+	if id, err := strconv.Atoi(arg); err == nil {
+		return ByID(id)
+	}
+
+	url, err := youtubedl.SearchYouTube(arg)
+	if err != nil {
+		return Track{}, err
+	}
+	human, err := youtubedl.GetYtDLTitle(url)
+	if err != nil {
+		human = arg // It may still play, so don't give up on it yet
+	}
+	return Track{Path: url, Human: human}, nil
 }
 
-func (list *List) QueueID(trackID int) (human string) {
-	human, path := search.GetTrackById(trackID)
+// ByID returns the local track with the given ID.
+func ByID(id int) (Track, error) {
+	human, path, err := search.GetTrackById(id)
+	if err != nil {
+		return Track{}, err
+	}
 	if path == "" {
-		return ""
+		return Track{}, fmt.Errorf("ID %d not found", id)
 	}
-	list.pAdd(path, human)
-
-	return human
+	return Track{Path: path, Human: human}, nil
 }
 
-func (list *List) queueYT(url, human string) bool {
-	list.pAdd(url, human)
-	return true // TODO Check with API if video is valid for youtube links
-}
-
-// Count is the amount of songs enqueued on the playlist
-func (list *List) Count() int {
-	return list.Size() - list.Position
+// Random returns up to amount random local tracks.
+func Random(amount int) ([]Track, error) {
+	ids, err := search.GetRandomTrackIDs(amount)
+	if err != nil {
+		return nil, err
+	}
+	var tracks []Track
+	for _, id := range ids {
+		track, err := ByID(id)
+		if err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, track)
+	}
+	return tracks, nil
 }

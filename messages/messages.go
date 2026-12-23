@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/dhowden/tag"
 	"github.com/iotku/mumzic/youtubedl"
@@ -32,35 +33,34 @@ type MessageTable struct {
 	cols  int
 }
 
-var messageBuffers = make(map[string][]string)
-var messageOffsets = make(map[string]int)
-
-func ResetMore(sender string) {
-	messageBuffers[sender] = nil
-	messageOffsets[sender] = 0
+// pager remembers the results of someone's last list/search, for use with more/less
+type pager struct {
+	rows  []string
+	start int // first row of the page they're looking at
 }
 
-func SendMore(sender, text string) {
-	messageBuffers[sender] = append(messageBuffers[sender], text)
-}
+var pagers = make(map[string]pager)
+var pagersMu sync.Mutex
 
 // SaveMoreRows adds the first rows limited by config.MaxLines to the provided
-// table and then saves the additional rows into the 'more' buffer
+// table and then saves all rows for use with 'more' and 'less'. Rows may contain HTML.
 func SaveMoreRows(sender string, maxLines int, rows []string, table MessageTable) int {
-	ResetMore(sender)
-	var i int
-	for i = 0; i < maxLines && i < len(rows); i++ {
-		table.AddRow(strconv.Itoa(i) + ": " + rows[i])
-		SendMore(sender, strconv.Itoa(i)+": "+rows[i])
+	numbered := make([]string, len(rows))
+	for i, row := range rows {
+		numbered[i] = strconv.Itoa(i) + ": " + row
 	}
 
-	var extra int
-	for ; i < len(rows); i++ {
-		SendMore(sender, strconv.Itoa(i)+": "+rows[i])
-		extra++
+	pagersMu.Lock()
+	pagers[sender] = pager{rows: numbered}
+	pagersMu.Unlock()
+
+	shown := page(numbered, 0, maxLines)
+	for _, row := range shown {
+		table.AddRow(row)
 	}
+
+	extra := len(rows) - len(shown)
 	if extra != 0 {
-		messageOffsets[sender] = maxLines
 		table.AddRow("---")
 		table.AddRow("There are " + strconv.Itoa(extra) + " additional results.")
 		table.AddRow("Use <b>more</b> and <b>less</b> to see them.")
@@ -69,19 +69,24 @@ func SaveMoreRows(sender string, maxLines int, rows []string, table MessageTable
 	return extra
 }
 
-func GetMore(sender string, maxLines int) (output []string) {
-	offset := messageOffsets[sender]
-	if offset == len(messageBuffers[sender]) {
-		return []string{"nothing more"}
+// page returns up to maxLines rows beginning with start
+func page(rows []string, start, maxLines int) []string {
+	return rows[start:min(start+max(maxLines, 1), len(rows))]
+}
+
+// GetMore moves sender to the next page of their results and returns it
+func GetMore(sender string, maxLines int) []string {
+	pagersMu.Lock()
+	defer pagersMu.Unlock()
+
+	current := pagers[sender]
+	next := current.start + max(maxLines, 1)
+	if next >= len(current.rows) {
+		return []string{"Nothing more"}
 	}
-	var i int
-	for i = offset; i < offset+maxLines && i < len(messageBuffers[sender]); i++ {
-		output = append(output, messageBuffers[sender][i])
-	}
-	if i <= len(messageBuffers[sender]) {
-		messageOffsets[sender] = i
-	}
-	return
+	current.start = next
+	pagers[sender] = current
+	return page(current.rows, current.start, maxLines)
 }
 
 func GetMoreTable(sender string, maxLines int) string {
@@ -92,26 +97,18 @@ func GetMoreTable(sender string, maxLines int) string {
 	return table.String()
 }
 
-func GetLess(sender string, maxLines int) (output []string) { // TODO: Investigate offsets not always being correct
-	offset := messageOffsets[sender] - maxLines
-	if offset+maxLines <= 0 {
+// GetLess moves sender to the previous page of their results and returns it
+func GetLess(sender string, maxLines int) []string {
+	pagersMu.Lock()
+	defer pagersMu.Unlock()
+
+	current := pagers[sender]
+	if current.start == 0 {
 		return []string{"Nothing less"}
 	}
-
-	if offset-maxLines < 0 {
-		offset = 0
-	}
-
-	var i int
-	for i = offset; i < offset+maxLines && i < len(messageBuffers[sender]); i++ {
-		output = append(output, messageBuffers[sender][i])
-	}
-	if offset <= maxLines {
-		messageOffsets[sender] = 0
-	} else {
-		messageOffsets[sender] -= maxLines
-	}
-	return
+	current.start = max(current.start-max(maxLines, 1), 0)
+	pagers[sender] = current
+	return page(current.rows, current.start, maxLines)
 }
 
 func GetLessTable(sender string, maxLines int) string {
@@ -141,7 +138,7 @@ func MakeTable(header string, columns ...string) MessageTable {
 	return MessageTable{&b, len(columns)}
 }
 
-// AddRow adds cells to a MessageTable
+// AddRow adds cells to a MessageTable. Cells may contain HTML, so anything else needs to be escaped beforehand.
 func (msgTbl MessageTable) AddRow(cells ...string) {
 	fmt.Fprintf(msgTbl.table, "<tr>")
 	for _, v := range cells {
@@ -156,43 +153,35 @@ func (msgTbl MessageTable) String() string {
 	return msgTbl.table.String()
 }
 
+// FindCoverArtPath returns the path of an image next to playPath, preferring those named cover or folder
 func FindCoverArtPath(playPath string) string {
 	basedir := filepath.Dir(playPath)
-	paths, err := os.ReadDir(basedir)
+	entries, err := os.ReadDir(basedir)
 	if err != nil {
 		return ""
 	}
 
-	// Try to find cover/folder.{png,jpg}
-	for _, path := range paths {
-		if path.IsDir() {
+	var firstImage string
+	for _, entry := range entries {
+		name := strings.ToLower(entry.Name())
+		switch filepath.Ext(name) {
+		case ".jpg", ".jpeg", ".png":
+		default:
+			continue
+		}
+		if entry.IsDir() {
 			continue
 		}
 
-		name := strings.ToLower(path.Name())
-		if (strings.Contains(name, "cover") || strings.Contains(name, "folder")) &&
-			strings.HasSuffix(name, ".jpg") || strings.HasSuffix(name, ".jpeg") ||
-			strings.HasSuffix(name, ".png") {
-			return filepath.Join(basedir, path.Name())
+		path := filepath.Join(basedir, entry.Name())
+		if strings.Contains(name, "cover") || strings.Contains(name, "folder") {
+			return path
 		}
-
-	}
-
-	// just get the first image
-	for _, path := range paths {
-		if path.IsDir() {
-			continue
-		}
-
-		name := strings.ToLower(path.Name())
-		if strings.HasSuffix(name, ".jpg") || strings.HasSuffix(name, ".jpeg") ||
-			strings.HasSuffix(name, ".png") {
-
-			return filepath.Join(basedir, path.Name())
+		if firstImage == "" {
+			firstImage = path
 		}
 	}
-
-	return ""
+	return firstImage
 }
 
 // GenerateCoverArtImg creates a base64 encoded html <img>
@@ -203,7 +192,7 @@ func FindCoverArtPath(playPath string) string {
 //
 // TODO: Option to override limits for servers with modified settings
 func GenerateCoverArtImg(image image.Image, maxBytes int) string {
-	resizedImg := resize.Resize(0, 100, image, resize.MitchellNetravali)
+	resizedImg := resize.Thumbnail(400, 100, image, resize.MitchellNetravali)
 	const minQual = 30
 	const maxQual = 80
 
@@ -248,24 +237,17 @@ func DecodeImage(filePath string) (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer file.Close()
 
 	img, _, err := image.Decode(file)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := file.Close(); err != nil {
-		log.Fatal(err)
-	}
-
-	return img, nil
+	return img, err
 }
 
 func NowPlaying(path, human string, isRadioMode bool, count int) string {
 	header := "<h2><u>Now Playing</u></h2><table><tr><td>"
 	var b strings.Builder
 	b.WriteString(`</td><td><table><tr><td><a href="`)
-	if strings.HasPrefix(path, "http") {
+	if youtubedl.IsURL(path) {
 		b.WriteString(html.EscapeString(path))
 	} else {
 		b.WriteString(html.EscapeString("https://youtube.com/search?q=" + url.QueryEscape(human)))
@@ -286,7 +268,7 @@ func NowPlaying(path, human string, isRadioMode bool, count int) string {
 	var img image.Image
 	var err error
 
-	if strings.HasPrefix(path, "http") { // ytdlp thumbnail
+	if youtubedl.IsURL(path) { // ytdlp thumbnail
 		img, err = youtubedl.GetYtDLThumbnail(path)
 	} else { // Local files
 		img, err = GetEmbdedImage(path) // Get embeded image
@@ -308,7 +290,7 @@ func NowPlaying(path, human string, isRadioMode bool, count int) string {
 
 // GetEmbdedImage decodes an embeded image from a media file as an image.Image
 func GetEmbdedImage(filePath string) (image.Image, error) {
-    //#nosec G304 - We trust that the mediadb is a secure source of file paths
+	//#nosec G304 - We trust that the mediadb is a secure source of file paths
 	//              However, if we were to get filePath from a user controlled
 	//              source this expectation may not hold.
 	file, err := os.Open(filePath)

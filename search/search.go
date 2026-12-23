@@ -2,97 +2,89 @@ package search
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
-	"log"
+	"strings"
 
 	"github.com/iotku/mumzic/database"
-	_ "github.com/mattn/go-sqlite3"
 )
 
-// Aggressively fail on error
-func checkErrPanic(err error) {
+// MaxResults is the most tracks returned by FindArtistTitle
+const MaxResults = 25
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// GetRandomTrackIDs asks the database for up to amount random IDs, there are none if no local tracks are available.
+func GetRandomTrackIDs(amount int) ([]int, error) {
+	if database.MediaDB == nil {
+		return nil, nil
+	}
+
+	rows, err := database.MediaDB.Query("SELECT ROWID FROM music ORDER BY random() LIMIT ?", amount)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("media database: %w", err)
 	}
-}
+	defer rows.Close()
 
-// GetRandomTrackIDs asks the database for n random IDs from the database
-func GetRandomTrackIDs(amount int) (idList []int) {
-	if database.GetMaxID() == 0 {
-		return
-	}
-
-	var rows *sql.Rows
-	rows, err := database.MediaDB.Query("SELECT ROWID from music ORDER BY random() LIMIT ?", amount)
-	checkErrPanic(err)
+	var ids []int
 	for rows.Next() {
 		var id int
-		if err = rows.Scan(&id); err != nil {
-			log.Fatalln("GetRandomTrackIDs failed to scan rows.")
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("media database: %w", err)
 		}
-		idList = append(idList, id)
+		ids = append(ids, id)
 	}
-	return
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("media database: %w", err)
+	}
+	return ids, nil
 }
 
-// RandomTrackID returns the ID of a random track, or false if there are no local tracks.
-func RandomTrackID() (int, bool) {
-	ids := GetRandomTrackIDs(1)
-	if len(ids) == 0 {
-		return 0, false
-	}
-	return ids[0], true
-}
-
-// GetTrackById returns the "Human" friendly output and raw path of a track by its ID
-func GetTrackById(trackID int) (human, path string) {
-	if trackID > database.GetMaxID() || trackID < 1 {
-		return "", ""
-	}
-	var artist, title, album string
-	err := database.MediaDB.QueryRow("SELECT path,artist,title,album from music where ROWID = ?", trackID).Scan(&path, &artist, &title, &album)
-	if err != nil {
-		if err.Error() == "sql: no rows in result set" {
-			return "", ""
-		}
-	}
-	checkErrPanic(err)
-
-	human = artist + " - " + title
-	return
-}
-
-func FindArtistTitle(Query string) []string {
-	Query = fmt.Sprintf("%%%s%%", Query)
-	rows := makeDbQuery("SELECT ROWID, * FROM music where (artist || \" \" || title)  LIKE ? LIMIT 25", Query)
-
-	if rows == nil { // DB was null
-		return []string{}
-	}
-
-	var rowID int
-	var artist, album, title, path string
-	var output []string
-	for rows.Next() {
-		err := rows.Scan(&rowID, &artist, &album, &title, &path)
-		checkErrPanic(err)
-		output = append(output, fmt.Sprintf("#%d | %s - %s (%s)", rowID, artist, title, album))
-	}
-	checkErrPanic(rows.Close())
-
-	return output
-}
-
-// Helper Functions
-func makeDbQuery(query string, args ...interface{}) *sql.Rows {
+// GetTrackById returns the "Human" friendly output and raw path of a track by its ID. Both are empty if there is no
+// such track.
+func GetTrackById(trackID int) (human, path string, err error) {
 	if database.MediaDB == nil {
-		log.Println("SongDB was null when making DB Query!")
-		return nil
+		return "", "", nil
 	}
 
-	rows, err := database.MediaDB.Query(query, args...)
-	checkErrPanic(err)
+	var artist, title string
+	err = database.MediaDB.QueryRow("SELECT path, artist, title FROM music WHERE ROWID = ?", trackID).Scan(&path, &artist, &title)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	} else if err != nil {
+		return "", "", fmt.Errorf("media database: %w", err)
+	}
+	return artist + " - " + title, path, nil
+}
 
-	// Don't forget to close in function where called.
-	return rows
+// FindArtistTitle returns descriptions of the local tracks matching query. hasMore is true if there were more than
+// MaxResults.
+func FindArtistTitle(query string) (results []string, hasMore bool, err error) {
+	if database.MediaDB == nil {
+		return nil, false, nil
+	}
+
+	rows, err := database.MediaDB.Query(`SELECT ROWID, artist, title, album FROM music
+		WHERE (artist || ' ' || title) LIKE ? ESCAPE '\'
+		ORDER BY artist, album, ROWID LIMIT ?`, "%"+likeEscaper.Replace(query)+"%", MaxResults+1)
+	if err != nil {
+		return nil, false, fmt.Errorf("media database: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		if len(results) == MaxResults {
+			return results, true, nil
+		}
+		var rowID int
+		var artist, title, album string
+		if err := rows.Scan(&rowID, &artist, &title, &album); err != nil {
+			return nil, false, fmt.Errorf("media database: %w", err)
+		}
+		results = append(results, fmt.Sprintf("#%d | %s - %s (%s)", rowID, artist, title, album))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("media database: %w", err)
+	}
+	return results, false, nil
 }

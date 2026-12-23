@@ -102,24 +102,49 @@ func FindUser(client *gumble.Client, username string) (user *gumble.User) {
 	return user
 }
 
+// ChannelPath returns the names of the channels leading from (but excluding) the root to the one the bot is in.
+func ChannelPath(client *gumble.Client) (path []string) {
+	client.Do(func() {
+		for channel := client.Self.Channel; channel != nil && !channel.IsRoot(); channel = channel.Parent {
+			path = append([]string{channel.Name}, path...)
+		}
+	})
+	return path
+}
+
+// Move asks the server to move the bot to channel, which takes effect later on.
+func Move(client *gumble.Client, channel *gumble.Channel) {
+	packet := MumbleProto.UserState{Session: &client.Self.Session, ChannelId: &channel.ID}
+	LogErr(client.Conn.WriteProto(&packet), "Move")
+}
+
 // StripHTMLTags removes all html tags from string in order to be parsed easier
 func StripHTMLTags(str string) string {
 	return htmlTags.ReplaceAllString(str, "")
 }
 
+// enqueue never blocks, so it may be used while holding locks. A full queue is already over a minute behind.
+func enqueue(bundle msgBundle) {
+	select {
+	case msgChan <- bundle:
+	default:
+		log.Println("[error] too many outgoing messages, dropping one")
+	}
+}
+
 // ChanMsg sends supplied to the current mumble channel the bot is occupying
 func ChanMsg(client *gumble.Client, msg string) {
-	msgChan <- msgBundle{client: client, kind: kindChannel, msg: msg}
+	enqueue(msgBundle{client: client, kind: kindChannel, msg: msg})
 }
 
 // UserMsg sends msg directly to user by username supplied
 func UserMsg(client *gumble.Client, username string, msg string) {
-	msgChan <- msgBundle{client: client, kind: kindUser, username: username, msg: msg}
+	enqueue(msgBundle{client: client, kind: kindUser, username: username, msg: msg})
 }
 
 // SetComment sets the comment for itself
 func SetComment(client *gumble.Client, comment string) {
-	msgChan <- msgBundle{client: client, kind: kindComment, msg: comment}
+	enqueue(msgBundle{client: client, kind: kindComment, msg: comment})
 }
 
 // MsgDispatch will send to either UserMsg or ChanMsg depending on if message is private or not.
