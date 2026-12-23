@@ -16,6 +16,9 @@ RUN go mod download
 
 COPY . .
 
+# whitelist.txt is optional, use the example if there is none
+RUN [ -f whitelist.txt ] || cp whitelist-example.txt whitelist.txt
+
 RUN go build -o mumzic
 
 
@@ -33,5 +36,9 @@ RUN apk add --no-cache \
 
 COPY --from=builder /app/mumzic .
 COPY --from=builder /app/whitelist.txt /app/
+
+# config.db and playlists/ are kept here
+ENV MUMZIC_DATA_DIR=/config
+VOLUME /config
 
 ENTRYPOINT ["./mumzic"]

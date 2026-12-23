@@ -1,0 +1,9 @@
+.git
+.github
+.claude
+.env
+*.db
+*.pem
+*.pkcs12
+playlists/
+doc/

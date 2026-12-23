@@ -39,14 +39,36 @@ Rebuild the image to upgrade (e.g. after a git pull)
 docker compose up --build
 ```
 
+YouTube changes often, so an outdated yt-dlp is the most likely reason for links to stop working. The command above reuses the
+version which was downloaded first, to update it as well use:
+
+```bash
+docker compose build --pull --no-cache
+```
+
+Your configuration and playlist are kept in the `config` volume. The bot is restarted when it loses the connection to the server,
+but not when it gets kicked or banned.
+
 > [!NOTE]
->See docker-compose.yml if you want to enable bindings for a local media.db (still needs work for persistance see [#51](https://github.com/iotku/mumzic/issues/51))
+>See docker-compose.yml if you want to enable bindings for a local media.db
+
+### Allowed URLs
+
+Only URLs listed in `whitelist.txt` can be played, and searching requires `https://www.youtube.com/` to be one of them.
+Start with a copy of the example, which allows YouTube and SoundCloud:
+
+```bash
+cp whitelist-example.txt whitelist.txt
+```
+
+Docker uses the example if there is no `whitelist.txt` while building the image. Use the `reload` command after changing the file
+when running outside of Docker, or rebuild the image otherwise.
 
 
 ## Development
 ### Dependencies
 
-Base Reqirements: go (>=1.20) / ffmpeg / yt-dlp / sqlite3 
+Base Reqirements: go (>=1.21) / ffmpeg / yt-dlp / sqlite3 
 
 Development Headers: opus / opusfile
 
@@ -115,6 +137,11 @@ You can `go build` which should pull in my modified gumble which has stereo supp
 ```
 
 For additional options (such as setting the **username** or **password**), see `mumzic -help`
+
+`config.db` and `playlists/` are kept in the current directory, set `MUMZIC_DATA_DIR` to use another one.
+
+The bot exits with status 1 when it loses the connection to the server, so use something like systemd with `Restart=on-failure`
+if you want it to reconnect.
 
 <details>
 <summary>Gumble CLI Flags</summary>

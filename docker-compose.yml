@@ -2,10 +2,16 @@ services:
   mumzic:
     build: .
     image: mumzic:latest
+    init: true # cleans up after processes left behind by yt-dlp
+    restart: on-failure # reconnects after losing the connection, but not after being kicked or banned
     env_file:
       - .env # copy from .env-example with server info
     command: ["-insecure", "-password", "${MUMZIC_PASSWORD}", "-server", "${MUMZIC_SERVER}", "-username", "${MUMZIC_USER}"]
- #   volumes:
+    volumes:
+      - config:/config # config.db and playlists
+    #  Local files: generate media.db BEFORE uncommenting these, otherwise Docker creates a directory in its place
     #  - "${HOME}/Music:/app/Music:ro" # genMusicSQLiteDB -trim="${HOME}/Music" -prefix="/app/Music" ${HOME}/Music
-    #  - ./media.db:/app/media.db # <-- from genMusicSQLiteDB
-      # Soon: we need to have a way to persist config.db
+    #  - ./media.db:/app/media.db:ro # <-- from genMusicSQLiteDB
+
+volumes:
+  config:

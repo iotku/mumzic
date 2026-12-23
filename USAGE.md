@@ -7,17 +7,21 @@ Note: PMing the bot currently doesn't have the prefix for commands, so **!summon
 | Command | Info                      | Notes                                         |
 |---------|---------------------------|-----------------------------------------------|
 | !summon | Bot joins sender's channel| PM the bot if you are not in the same channel | 
+| !help   | Link to this page         |                                               |
+| !saveconf | Save volume and channel | Also happens when the bot shuts down          |
+| !reload | Reload `whitelist.txt`    | See [README](README.md#allowed-urls)          |
+| !uinfo  | Certificate hash of the bot |                                             |
 
 ### Playback
 | Command                      | Info                                               | Notes                                                                 |
 |------------------------------|----------------------------------------------------|-----------------------------------------------------------------------|
-| play/add [ID or URL]         | Play track via ID or URL                           | Numeric IDs (found with !search) or Youtube/Soundcloud URL            |
-| random/rand [#]              | Add Random Tracks                                  | Random track(s) from filesystem                                       |
-| radio                        | Starts/Stops "Radio Mode"                          | Shuffles through local media files continously                        |
-| stop                         | Stop playing track                                 | If you use !play with no arguments; will restart track from beginning |
-| skip/next [#]                | skip # amount of tracks                            | Default 1                                                             |
-| playnow  [ID or URL]         | Play provided ID or URL immediately                |                                                                       |
-| playnext/addnext [ID or URL] | Add the provided ID or URL after the current track |                                                                       |
+| play/add [ID, URL or search] | Play track via ID, URL or YouTube search           | Numeric IDs (found with !search) or Youtube/Soundcloud URL            |
+| random/rand [#]              | Add Random Tracks                                  | Random track(s) from filesystem, 5 at most by default                 |
+| radio                        | Starts/Stops "Radio Mode"                          | Shuffles through local media files whenever the playlist runs out     |
+| stop                         | Stop playing track                                 | Ends "Radio Mode". !play without arguments restarts the track         |
+| skip/next [#]                | skip # amount of tracks                            | Default 1. Only skips 1 if there are less than # tracks left          |
+| playnow  [ID, URL or search] | Play provided ID or URL immediately                |                                                                       |
+| playnext/addnext [ID, URL or search] | Add the provided ID or URL after the current track |                                                                       |
 
 
 ### Playlist
@@ -34,6 +38,7 @@ Note: PMing the bot currently doesn't have the prefix for commands, so **!summon
 | volume [1-100]   | Set Volume percentage                 |                                                                           |
 | target           | Send audio to you directly            | Works no matter what channel you are in as long as Whispers are enabled   |
 | untarget         | Don't send audio to you directly      | Remove you from audio targetting list                                     |
+| retarget         | Send the list of targets again        | Only needed if targets stopped receiving audio                            |
 
 ## Generating a local media.db (for local file playback)
 
