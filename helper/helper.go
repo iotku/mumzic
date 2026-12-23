@@ -6,84 +6,120 @@ import (
 	"time"
 
 	"layeh.com/gumble/gumble"
+	"layeh.com/gumble/gumble/MumbleProto"
+)
+
+type msgKind int
+
+const (
+	kindChannel msgKind = iota
+	kindUser
+	kindComment
 )
 
 type msgBundle struct {
 	client   *gumble.Client
-	username string // If username not "", consider as private message
+	kind     msgKind
+	username string // recipient, only for kindUser
 	msg      string
 }
 
-// Message rate limiting
-var msgBurstCount uint = 0
-var msgLastSentTime time.Time
-var msgChan = make(chan msgBundle)
+// Mumble servers generally have rate limiting which should be accounted for, messages sent too fast will be dropped!
+// Murmur default: Burst = 5, MessageLimit (after burst) 1/sec
+const (
+	burstLimit   = 5
+	burstReset   = 6 * time.Second
+	waitDuration = 1*time.Second + 120*time.Millisecond // How long to wait when throttling
+	queueSize    = 64
+)
 
-// How long to wait when throttling
-const waitDuration = 1*time.Second + 120*time.Millisecond
+var msgChan = make(chan msgBundle, queueSize)
+
+var htmlTags = regexp.MustCompile("<[^>]*>")
 
 func init() {
-	msgLastSentTime = time.Now()
-	go watchMsgChan()
+	go watchMsgChan(msgChan, sendBundle)
 }
 
-// watchMsgChan waits on the msgChan for incoming messages and rate limits the output in an attempt to avoid rate limits
-func watchMsgChan() {
-	for {
-		bundle := <-msgChan
-		// Mumble servers generally have rate limiting which should be accounted for
-		// Messages sent too fast will be dropped!
-		// Murmur default: Burst = 5, MessageLimit (after burst) 1/sec
-
-		currentTime := time.Now()
-
+// watchMsgChan waits on messages for incoming messages and rate limits the output in an attempt to avoid rate limits.
+// It is the only reader, so it must keep going no matter what happens to a single message.
+func watchMsgChan(messages <-chan msgBundle, send func(msgBundle)) {
+	var burstCount uint
+	lastSent := time.Now()
+	for bundle := range messages {
 		// Buffering logic to avoid messages being dropped by sending too fast
 		// TODO: Should the cooldown for private messages remain the same as for main channel messages?
-		if msgLastSentTime.Add(6 * time.Second).Before(currentTime) {
-			msgBurstCount = 0
+		if time.Since(lastSent) > burstReset {
+			burstCount = 0
 		}
-		msgBurstCount++
+		burstCount++
 
-		if msgBurstCount >= 5 {
+		if burstCount >= burstLimit {
 			time.Sleep(waitDuration)
 		}
 
-		// Actually send message to mumble server
-		if bundle.username == "" {
-			bundle.client.Self.Channel.Send(bundle.msg, false)
-		} else if bundle.username == bundle.client.Self.Name { // set comment for self
-			bundle.client.Self.SetComment(bundle.msg)
-		} else {
-			gumbleUser := bundle.client.Users.Find(bundle.username)
-			if gumbleUser == nil { // User not found.
-				return
-			}
-			gumbleUser.Send(bundle.msg)
-		}
-
-		msgLastSentTime = currentTime
+		send(bundle)
+		lastSent = time.Now()
 	}
+}
+
+// sendBundle sends the message to the mumble server. Messages to users who have since left are dropped.
+func sendBundle(bundle msgBundle) {
+	client := bundle.client
+	message := gumble.TextMessage{Message: bundle.msg}
+
+	switch bundle.kind {
+	case kindComment:
+		// Self.SetComment would panic if we've just been kicked
+		packet := MumbleProto.UserState{Session: &client.Self.Session, Comment: &bundle.msg}
+		LogErr(client.Conn.WriteProto(&packet), "Set comment")
+		return
+	case kindChannel:
+		// Client state may only be read inside of Do, as gumble modifies it when users join/leave/move.
+		client.Do(func() {
+			if client.Self.Channel != nil {
+				message.Channels = []*gumble.Channel{client.Self.Channel}
+			}
+		})
+	case kindUser:
+		if user := FindUser(client, bundle.username); user != nil {
+			message.Users = []*gumble.User{user}
+		}
+	}
+
+	if message.Channels == nil && message.Users == nil {
+		log.Println("Dropping message, recipient is gone:", bundle.username)
+		return
+	}
+	client.Send(&message)
+}
+
+// FindUser safely looks up a connected user by name, returns nil if there is no such user.
+func FindUser(client *gumble.Client, username string) (user *gumble.User) {
+	client.Do(func() {
+		user = client.Users.Find(username)
+	})
+	return user
 }
 
 // StripHTMLTags removes all html tags from string in order to be parsed easier
 func StripHTMLTags(str string) string {
-	removeHTMLTags := regexp.MustCompile("<[^>]*>")
-	return removeHTMLTags.ReplaceAllString(str, "")
+	return htmlTags.ReplaceAllString(str, "")
 }
 
 // ChanMsg sends supplied to the current mumble channel the bot is occupying
 func ChanMsg(client *gumble.Client, msg string) {
-	msgChan <- msgBundle{client, "", msg}
+	msgChan <- msgBundle{client: client, kind: kindChannel, msg: msg}
 }
 
 // UserMsg sends msg directly to user by username supplied
 func UserMsg(client *gumble.Client, username string, msg string) {
-	msgChan <- msgBundle{client, username, msg}
+	msgChan <- msgBundle{client: client, kind: kindUser, username: username, msg: msg}
 }
 
 // SetComment sets the comment for itself
 func SetComment(client *gumble.Client, comment string) {
-	msgChan <- msgBundle{client, client.Self.Name, comment}
+	msgChan <- msgBundle{client: client, kind: kindComment, msg: comment}
 }
 
 // MsgDispatch will send to either UserMsg or ChanMsg depending on if message is private or not.

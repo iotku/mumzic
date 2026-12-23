@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"os"
 )
 
@@ -27,15 +28,18 @@ func openDB(DatabasePath string) *sql.DB {
 	return database
 }
 
-// Query SQLite database to count maximum amount of rows, as to not point to non-existent ID
+// GetMaxID returns the highest track ID, or 0 if there are no local tracks available
 func GetMaxID() int {
-	if _, err := os.Stat(MediaDBPath); os.IsNotExist(err) {
+	if MediaDB == nil {
 		return 0
 	}
 
-	var count int
-	checkErrPanic(MediaDB.QueryRow("select max(ROWID) from music;").Scan(&count))
-	return count
+	var maxID int
+	if err := MediaDB.QueryRow("SELECT COALESCE(MAX(ROWID), 0) FROM music").Scan(&maxID); err != nil {
+		log.Println("[error] could not read media database:", err)
+		return 0
+	}
+	return maxID
 }
 
 // Aggressively fail on error

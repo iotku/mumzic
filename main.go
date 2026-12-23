@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 
 	"github.com/iotku/mumzic/commands"
@@ -72,6 +73,7 @@ func main() {
 			strippedMessage := helper.StripHTMLTags(e.Message)
 			if commands.IsCommand(strippedMessage, isPrivate, username, bConfig) {
 				go func() {
+					defer logPanic(strippedMessage)
 					commands.CommandDispatch(channelPlayer, strippedMessage, isPrivate, e.Sender.Name)
 				}()
 			}
@@ -89,6 +91,13 @@ func main() {
 			cleanUp()
 		},
 	})
+}
+
+// logPanic keeps a bug in a single command from taking down the whole bot
+func logPanic(command string) {
+	if r := recover(); r != nil {
+		log.Printf("[error] command %q panicked: %v\n%s", command, r, debug.Stack())
+	}
 }
 
 func logMessage(e *gumble.TextMessageEvent, isPrivate bool) {

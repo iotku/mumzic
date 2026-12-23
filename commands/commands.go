@@ -14,6 +14,8 @@ import (
 	"github.com/iotku/mumzic/youtubedl"
 )
 
+const noLocalTracks = "No local tracks available."
+
 func IsCommand(message string, isPrivate bool, username string, config *database.Config) bool {
 	message = strings.TrimSpace(message)
 	return strings.HasPrefix(message, config.Prefix) || strings.HasPrefix(message, username) || isPrivate
@@ -77,13 +79,22 @@ func CommandDispatch(player *playback.Player, msg string, isPrivate bool, sender
 
 func skip(player *playback.Player, sender string, isPrivate bool, arg string) {
 	if player.IsRadio {
-		playNow(player, sender, isPrivate, strconv.Itoa(search.GetRandomTrackIDs(1)[0]))
+		id, ok := search.RandomTrackID()
+		if !ok {
+			player.IsRadio = false
+			player.Stop(true)
+			helper.MsgDispatch(player.Client, isPrivate, sender, noLocalTracks)
+			return
+		}
+		playNow(player, sender, isPrivate, strconv.Itoa(id))
 		return
 	}
 
 	value, err := strconv.Atoi(arg)
-	if err != nil {
+	if arg == "" {
 		player.Skip(1)
+	} else if err != nil || value < 1 {
+		helper.MsgDispatch(player.Client, isPrivate, sender, "Invalid skip amount, must be 1 or more.")
 	} else {
 		player.Skip(value)
 	}
@@ -99,10 +110,15 @@ func playNow(player *playback.Player, sender string, isPrivate bool, track strin
 
 func toggleRadio(player *playback.Player, sender string, isPrivate bool) {
 	if !player.IsRadio {
+		id, ok := search.RandomTrackID()
+		if !ok {
+			helper.MsgDispatch(player.Client, isPrivate, sender, noLocalTracks)
+			return
+		}
 		helper.MsgDispatch(player.Client, isPrivate, sender, "Enabled Radio Mode, Shuffling forever.")
 		player.IsRadio = true
 		if !player.IsPlaying() {
-			playNow(player, sender, isPrivate, strconv.Itoa(search.GetRandomTrackIDs(1)[0]))
+			playNow(player, sender, isPrivate, strconv.Itoa(id))
 		}
 	} else {
 		player.IsRadio = false

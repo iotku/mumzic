@@ -35,6 +35,15 @@ func GetRandomTrackIDs(amount int) (idList []int) {
 	return
 }
 
+// RandomTrackID returns the ID of a random track, or false if there are no local tracks.
+func RandomTrackID() (int, bool) {
+	ids := GetRandomTrackIDs(1)
+	if len(ids) == 0 {
+		return 0, false
+	}
+	return ids[0], true
+}
+
 // GetTrackById returns the "Human" friendly output and raw path of a track by its ID
 func GetTrackById(trackID int) (human, path string) {
 	if trackID > database.GetMaxID() || trackID < 1 {

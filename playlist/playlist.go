@@ -116,7 +116,7 @@ func (list *List) Next() string {
 
 // Skip moves the position by amount, generally this should be called by a playback.Player
 func (list *List) Skip(amount int) string {
-	if list.Size()+amount < 0 || !list.HasNext() {
+	if amount < 1 || !list.HasNext() {
 		return ""
 	}
 

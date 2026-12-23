@@ -40,14 +40,13 @@ type Player struct {
 }
 
 func (player *Player) AddTarget(username string) {
-	user := player.Client.Users.Find(username)
+	user := helper.FindUser(player.Client, username)
 	if user == nil {
 		return // user not found
 	}
 	for _, v := range player.targets {
-		if v.UserID == user.UserID {
-			player.RemoveTarget(v.Name)
-			break
+		if v.Session == user.Session {
+			return // already targeted
 		}
 	}
 	player.targets = append(player.targets, user)
@@ -55,9 +54,12 @@ func (player *Player) AddTarget(username string) {
 }
 
 func (player *Player) RemoveTarget(username string) {
-	user := player.Client.Users.Find(username)
+	user := helper.FindUser(player.Client, username)
+	if user == nil {
+		return // user not found
+	}
 	for i, v := range player.targets {
-		if v.UserID == user.UserID {
+		if v.Session == user.Session {
 			player.targets = append(player.targets[:i], player.targets[i+1:]...)
 			break
 		}
@@ -168,8 +170,10 @@ func (player *Player) WaitForStop() {
 	}
 
 	if player.IsRadio {
-		err := player.Playlist.AddNext(strconv.Itoa(search.GetRandomTrackIDs(1)[0]))
-		if err != nil {
+		if id, ok := search.RandomTrackID(); !ok {
+			player.IsRadio = false
+			helper.ChanMsg(player.Client, "No local tracks available, disabled Radio Mode.")
+		} else if err := player.Playlist.AddNext(strconv.Itoa(id)); err != nil {
 			helper.ChanMsg(player.Client, "<b style=\"color:red\">Error Adding Radio Track: </b>"+err.Error())
 			log.Println("Radio failed to Playlist.AddNext a random track ID, stale database?: ", err)
 		}
