@@ -3,24 +3,46 @@ package youtubedl
 import (
 	"bufio"
 	"bytes"
-	_ "embed"
+	"context"
 	"errors"
+	"fmt"
 	"image"
+	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
-	"strconv"
+	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"layeh.com/gumble/gumbleffmpeg"
 )
 
-// allowedURLs holds the parsed whitelist entries
+const (
+	maxThumbnailBytes  = 5 << 20
+	maxThumbnailPixels = 4096 * 4096
+	maxErrorOutput     = 1000 // how much of the end of yt-dlp's error output to log
+)
+
+// How long to wait for yt-dlp to look up information about a track
+var lookupTimeout = 30 * time.Second
+
+var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+// allowedURLs holds the parsed whitelist entries, which may be reloaded while other commands are reading them
 var allowedURLs []*url.URL
+var allowedURLsMu sync.RWMutex
 var whitelistFile = "whitelist.txt"
+
+var (
+	urlLike = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*:)?//`)
+	videoID = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+)
 
 func init() {
 	err := LoadAllowedURLPrefixesFromFile()
@@ -56,9 +78,15 @@ func scanURLPrefixes(scanner *bufio.Scanner) error {
 		allowed = append(allowed, entry)
 	}
 
+	if err := scanner.Err(); err != nil {
+		return err // keep the previous whitelist rather than applying part of the new one
+	}
+
+	allowedURLsMu.Lock()
 	allowedURLs = allowed
-	log.Printf("Allowed URLs: %v", allowedURLs)
-	return scanner.Err()
+	allowedURLsMu.Unlock()
+	log.Printf("Allowed URLs: %v", allowed)
+	return nil
 }
 
 // parseHTTPURL parses an absolute http(s) URL, rejecting forms which could disguise the real destination
@@ -84,9 +112,18 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// IsURL returns true if text looks like a URL of any scheme, as opposed to a search or track ID
+func IsURL(text string) bool {
+	return urlLike.MatchString(text)
+}
+
 // IsWhiteListedURL returns true if the URL has the same scheme and host as a whitelist entry, and is at or below its path
 func IsWhiteListedURL(rawURL string) bool {
-	if len(allowedURLs) == 0 {
+	allowedURLsMu.RLock()
+	allowed := allowedURLs // never modified in place, only replaced
+	allowedURLsMu.RUnlock()
+
+	if len(allowed) == 0 {
 		log.Println("IsWhiteListedURL was called, but there are no allowed URLs")
 		return false
 	}
@@ -96,7 +133,7 @@ func IsWhiteListedURL(rawURL string) bool {
 		return false
 	}
 
-	for _, entry := range allowedURLs {
+	for _, entry := range allowed {
 		if target.Scheme == entry.Scheme && strings.EqualFold(target.Host, entry.Host) &&
 			hasURIPrefix(target.RequestURI(), entry.RequestURI()) {
 			return true
@@ -123,89 +160,118 @@ func SearchYouTube(query string) (string, error) {
 	}
 	// The explicit ytsearch1: prefix forces a search. --default-search would still fetch a query that is a URL,
 	// bypassing the whitelist.
-	// #nosec G204 -- '--' prevents argument injection
-	ytDL := exec.Command("yt-dlp", "--no-playlist", "--get-id", "--", "ytsearch1:"+query)
-	var output bytes.Buffer
-	ytDL.Stdout = &output
-	err := ytDL.Run()
+	id, err := lookup("ytsearch1:"+query, "--get-id")
 	if err != nil {
 		return "", errors.New("YouTube search failed for: " + query)
 	}
-
-	videoID := strings.TrimSpace(output.String())
-	if videoID == "" {
+	if !videoID.MatchString(id) {
 		return "", errors.New("YouTube search found no results")
 	}
 
 	// Convert video ID to full YouTube URL
-	return "https://www.youtube.com/watch?v=" + videoID, nil
+	return "https://www.youtube.com/watch?v=" + id, nil
 }
 
+// GetYtDLTitle returns the title for a URL, or an error if yt-dlp can't find anything playable there
 func GetYtDLTitle(url string) (string, error) {
-	// #nosec G204 -- URL is strictly validated and '--' prevents argument injection
-	ytDL := exec.Command("yt-dlp", "--no-playlist", "-e", "--", url)
-	var output bytes.Buffer
-	ytDL.Stdout = &output
-	err := ytDL.Run()
+	title, err := lookup(url, "-e")
 	if err != nil {
 		return url, errors.New("YDL failed to get title for: " + url)
 	}
-	return output.String(), nil
+	if title == "" {
+		return url, nil
+	}
+	return title, nil
 }
 
 func GetYtDLSource(url string) gumbleffmpeg.Source {
-	return gumbleffmpeg.SourceExec("yt-dlp", "--no-playlist", "-f", "bestaudio", "--rm-cache-dir", "-q", "-o", "-", "--", url)
+	return gumbleffmpeg.SourceExec("yt-dlp", "--no-playlist", "--playlist-items", "1", "-f", "bestaudio/best", "-q", "-o", "-", "--", url)
 }
 
-// GetYtDLThumbnail fetches the thumbnail for a YouTube video and returns it as base64-encoded data
-func GetYtDLThumbnail(url string) (image.Image, error) {
-	// get the thumbnail URL using yt-dlp
-	// #nosec G204 -- URL is strictly validated and '--' prevents argument injection
-	ytDL := exec.Command("yt-dlp", "--no-playlist", "--get-thumbnail", "--", url)
-	var output bytes.Buffer
+// lookup asks yt-dlp for a single piece of information about target and returns the first line of its answer.
+// Only the first item of playlists and channels is considered, as listing all of them can take a very long time.
+func lookup(target string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+	defer cancel()
+
+	args = append([]string{"--no-playlist", "--playlist-items", "1", "--socket-timeout", "10"}, args...)
+	args = append(args, "--", target)
+	// #nosec G204 -- target is a whitelisted URL or explicit search and '--' prevents argument injection
+	ytDL := exec.CommandContext(ctx, "yt-dlp", args...)
+	ytDL.WaitDelay = 2 * time.Second // children of yt-dlp may keep the output open after it was killed
+	var output, errOutput bytes.Buffer
 	ytDL.Stdout = &output
-	err := ytDL.Run()
+	ytDL.Stderr = &errOutput
+
+	if err := ytDL.Run(); err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		message := errOutput.Bytes()
+		if len(message) > maxErrorOutput {
+			message = message[len(message)-maxErrorOutput:]
+		}
+		log.Printf("[error] yt-dlp failed for %q: %v: %s", target, err, message) // #nosec G706
+		return "", err
+	}
+
+	line, _, _ := strings.Cut(strings.TrimSpace(output.String()), "\n")
+	return strings.TrimSpace(line), nil
+}
+
+// GetYtDLThumbnail fetches the thumbnail for a URL and returns the decoded image
+func GetYtDLThumbnail(url string) (image.Image, error) {
+	thumbnailURL, err := lookup(url, "--get-thumbnail")
 	if err != nil {
-		return nil, errors.New("Youtube-DL failed to get thumbnail URL for " + url + ": " + err.Error())
+		return nil, fmt.Errorf("yt-dlp failed to get thumbnail URL for %s: %w", url, err)
 	}
-
-	thumbnailURL := strings.TrimSpace(output.String())
 	if thumbnailURL == "" {
-		return nil, errors.New("No thumbnail URL found for " + url)
+		return nil, errors.New("no thumbnail URL found for " + url)
 	}
 
-	// If the URL is WebP, try to get a JPEG version instead
+	// We can't decode WebP, but YouTube thumbnails often have a JPEG version available
 	if strings.Contains(thumbnailURL, ".webp") {
-		// Try to get a different thumbnail format by modifying the URL
-		// YouTube thumbnails often have multiple formats available
 		jpegURL := strings.Replace(thumbnailURL, ".webp", ".jpg", 1)
 		jpegURL = strings.Replace(jpegURL, "_webp", "", 1)
-
-		// Test if the JPEG URL exists
-		// #nosec G107 -- thumbnailURL is from yt-dlp for a whitelisted video, considered safe
-		resp, err := http.Head(jpegURL)
-		if err == nil && resp.StatusCode == http.StatusOK {
-			thumbnailURL = jpegURL
+		if img, err := downloadImage(jpegURL); err == nil {
+			return img, nil
 		}
 	}
 
-	// Download the thumbnail
-	// #nosec G107
-	resp, err := http.Get(thumbnailURL)
+	return downloadImage(thumbnailURL)
+}
+
+// downloadImage fetches and decodes an image, refusing any which would take an unreasonable amount of memory
+func downloadImage(url string) (image.Image, error) {
+	resp, err := httpClient.Get(url) // #nosec G107 -- from yt-dlp for a whitelisted URL
 	if err != nil {
-		return nil, errors.New("Failed to download thumbnail from " + thumbnailURL + ": " + err.Error())
+		return nil, fmt.Errorf("failed to download thumbnail: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New("Failed to download thumbnail, status: " + strconv.Itoa(resp.StatusCode))
+		return nil, errors.New("failed to download thumbnail, status: " + resp.Status)
 	}
 
-	// Decode the image
-	img, _, err := image.Decode(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxThumbnailBytes+1))
 	if err != nil {
-		return nil, errors.New("Failed to decode thumbnail image: " + err.Error())
+		return nil, fmt.Errorf("failed to download thumbnail: %w", err)
+	}
+	if len(data) > maxThumbnailBytes {
+		return nil, errors.New("thumbnail file is too large")
 	}
 
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode thumbnail: %w", err)
+	}
+	if int64(config.Width)*int64(config.Height) > maxThumbnailPixels {
+		return nil, errors.New("thumbnail dimensions are too large")
+	}
+
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode thumbnail: %w", err)
+	}
 	return img, nil
 }
