@@ -9,6 +9,7 @@ import (
 	_ "image/png"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -17,8 +18,8 @@ import (
 	"layeh.com/gumble/gumbleffmpeg"
 )
 
-// ! Don't forget to end url prefix with / !
-var AllowedURLPrefixes []string
+// allowedURLs holds the parsed whitelist entries
+var allowedURLs []*url.URL
 var whitelistFile = "whitelist.txt"
 
 func init() {
@@ -40,42 +41,79 @@ func LoadAllowedURLPrefixesFromFile() error {
 }
 
 func scanURLPrefixes(scanner *bufio.Scanner) error {
-	AllowedURLPrefixes = AllowedURLPrefixes[:0] // reset
+	var allowed []*url.URL
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") { // Ignore # comments
 			continue
 		}
 
-		if !strings.HasPrefix(line, "http://") && !strings.HasPrefix(line, "https://") {
-			log.Println("Invalid entry (" + line + ") must start with http:// or https:// ") // #nosec G706
+		entry, err := parseHTTPURL(line)
+		if err != nil {
+			log.Printf("Ignoring invalid %s entry %q: %v", whitelistFile, line, err) // #nosec G706
 			continue
 		}
-
-		if !strings.HasSuffix(line, "/") { // We're not enforcing this, but this is a good idea.
-			log.Println("[WARN] " + whitelistFile + ": " + line + " does not end with trailing / This may allow yt-dl URL bypasses.") // #nosec G706
-		}
-
-		AllowedURLPrefixes = append(AllowedURLPrefixes, line)
-
+		allowed = append(allowed, entry)
 	}
 
-	log.Printf("Allowed URL prefixes: %v", AllowedURLPrefixes)
+	allowedURLs = allowed
+	log.Printf("Allowed URLs: %v", allowedURLs)
 	return scanner.Err()
 }
 
-// IsWhiteListedURL returns true if URL begins with an acceptable URL for ytdl
-func IsWhiteListedURL(url string) bool {
-	if len(AllowedURLPrefixes) == 0 {
-		log.Println("IsWhiteListedURL was called, but there are no allowedURLPrefixes")
+// parseHTTPURL parses an absolute http(s) URL, rejecting forms which could disguise the real destination
+func parseHTTPURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, errors.New("must start with http:// or https://")
+	}
+	if u.Host == "" {
+		return nil, errors.New("missing host")
+	}
+	if u.User != nil {
+		return nil, errors.New("credentials are not allowed")
+	}
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == ".." {
+			return nil, errors.New("path must not contain ..")
+		}
+	}
+	return u, nil
+}
+
+// IsWhiteListedURL returns true if the URL has the same scheme and host as a whitelist entry, and is at or below its path
+func IsWhiteListedURL(rawURL string) bool {
+	if len(allowedURLs) == 0 {
+		log.Println("IsWhiteListedURL was called, but there are no allowed URLs")
+		return false
 	}
 
-	for _, prefix := range AllowedURLPrefixes {
-		if strings.HasPrefix(url, prefix) {
+	target, err := parseHTTPURL(rawURL)
+	if err != nil {
+		return false
+	}
+
+	for _, entry := range allowedURLs {
+		if target.Scheme == entry.Scheme && strings.EqualFold(target.Host, entry.Host) &&
+			hasURIPrefix(target.RequestURI(), entry.RequestURI()) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasURIPrefix is a prefix match which doesn't stop midway through a path segment, so /artist won't match /artist2.
+// Prefixes containing a query (/watch?v=) match as is.
+func hasURIPrefix(uri, prefix string) bool {
+	rest, ok := strings.CutPrefix(uri, prefix)
+	if !ok {
+		return false
+	}
+	return rest == "" || strings.HasSuffix(prefix, "/") || strings.Contains(prefix, "?") ||
+		rest[0] == '/' || rest[0] == '?'
 }
 
 // SearchYouTube searches for a video on YouTube using yt-dlp and returns the first result URL
@@ -83,8 +121,10 @@ func SearchYouTube(query string) (string, error) {
 	if !IsWhiteListedURL("https://www.youtube.com/") {
 		return "", errors.New("YouTube is not whitelisted")
 	}
-	// #nosec G204 '--' hopefully prevents argument injection
-	ytDL := exec.Command("yt-dlp", "--no-playlist", "--get-id", "--default-search", "ytsearch1", "--", query)
+	// The explicit ytsearch1: prefix forces a search. --default-search would still fetch a query that is a URL,
+	// bypassing the whitelist.
+	// #nosec G204 -- '--' prevents argument injection
+	ytDL := exec.Command("yt-dlp", "--no-playlist", "--get-id", "--", "ytsearch1:"+query)
 	var output bytes.Buffer
 	ytDL.Stdout = &output
 	err := ytDL.Run()
